@@ -74,8 +74,15 @@ func TestDeploymentRouteIngressRunnerIntegrationDoesNotProcessWhenScopeLockIsHel
 	var stillLocked bool
 	if err := connection.QueryRow(
 		ctx,
-		"SELECT pg_try_advisory_lock($1::bigint)",
-		lockKey,
+		`
+			SELECT EXISTS (
+				SELECT 1
+				FROM pg_locks
+				WHERE pid = pg_backend_pid()
+				  AND locktype = 'advisory'
+				  AND granted
+			)
+		`,
 	).Scan(&stillLocked); err != nil {
 		t.Fatalf("verify original advisory lock remains held: %v", err)
 	}
