@@ -224,6 +224,10 @@ jobs:
           echo "NEXVARIN_BUILDKIT_PATH=$BUILDKIT_BIN_DIR/buildctl" >> "$GITHUB_ENV"
           echo "NEXVARIN_BUILDKIT_ADDRESS=unix://${socket}" >> "$GITHUB_ENV"
 
+      - name: Resolve Go dependencies
+        shell: bash
+        run: go mod tidy
+
       - name: Build and validate a real OCI archive
         shell: bash
         env:
