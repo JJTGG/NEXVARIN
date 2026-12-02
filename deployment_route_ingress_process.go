@@ -9,10 +9,10 @@ import (
 )
 
 const (
-	deploymentRouteIngressCaddySocketEnv = "NEXVARIN_CADDY_ADMIN_SOCKET"
-	deploymentRouteIngressServerNameEnv  = "NEXVARIN_CADDY_SERVER_NAME"
+	deploymentRouteIngressCaddySocketEnv   = "NEXVARIN_CADDY_ADMIN_SOCKET"
+	deploymentRouteIngressServerNameEnv    = "NEXVARIN_CADDY_SERVER_NAME"
 	deploymentRouteIngressPreviewSuffixEnv = "NEXVARIN_PREVIEW_SUFFIX"
-	deploymentRouteIngressWorkerIDEnv    = "NEXVARIN_INGRESS_WORKER_ID"
+	deploymentRouteIngressWorkerIDEnv      = "NEXVARIN_INGRESS_WORKER_ID"
 )
 
 type deploymentRouteIngressProcessConfig struct {
