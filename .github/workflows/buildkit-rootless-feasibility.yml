@@ -1,0 +1,232 @@
+name: BuildKit rootless feasibility
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/buildkit-rootless-feasibility.yml
+      - operation_worker_buildkit_integration_test.go
+
+permissions:
+  contents: read
+
+jobs:
+  rootless-buildkit:
+    name: Rootless BuildKit OCI integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Install rootless runtime requirements
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+          sudo apt-get install --yes \
+            ca-certificates \
+            curl \
+            runc \
+            uidmap
+
+          runner_user="$(id -un)"
+
+          if ! awk -F: -v user="$runner_user" \
+            '$1 == user && $3 >= 65536 { found = 1 }
+             END { exit !found }' /etc/subuid; then
+            sudo usermod --add-subuids 100000-165535 "$runner_user"
+          fi
+
+          if ! awk -F: -v user="$runner_user" \
+            '$1 == user && $3 >= 65536 { found = 1 }
+             END { exit !found }' /etc/subgid; then
+            sudo usermod --add-subgids 100000-165535 "$runner_user"
+          fi
+
+          if [ "$(id -u)" -eq 0 ]; then
+            echo "BuildKit feasibility must run as a non-root user."
+            exit 1
+          fi
+
+          if [ ! -r /proc/sys/user/max_user_namespaces ] ||
+            [ "$(cat /proc/sys/user/max_user_namespaces)" -le 0 ]; then
+            echo "Unprivileged user namespaces are unavailable."
+            exit 1
+          fi
+
+          command -v newuidmap
+          command -v newgidmap
+          command -v runc
+
+      - name: Download and verify pinned BuildKit and RootlessKit
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          buildkit_version="0.35.1"
+          rootlesskit_version="3.3.0"
+
+          buildkit_archive="buildkit-v${buildkit_version}.linux-amd64.tar.gz"
+          rootlesskit_archive="rootlesskit-x86_64.tar.gz"
+
+          buildkit_digest="b248c2b91698aafef11818fe8b681dc5e341581f7d5676709ff45ca1f29b0408"
+          rootlesskit_digest="0e757c8f80510d764df8c9a5f169805580b48d02329f0a200900e261ecec27ed"
+
+          buildkit_directory="${RUNNER_TEMP}/buildkit"
+          rootlesskit_directory="${RUNNER_TEMP}/rootlesskit"
+
+          mkdir -p "$buildkit_directory" "$rootlesskit_directory"
+
+          curl --fail --location --retry 3 --retry-all-errors \
+            --silent --show-error \
+            "https://github.com/moby/buildkit/releases/download/v${buildkit_version}/${buildkit_archive}" \
+            --output "${RUNNER_TEMP}/${buildkit_archive}"
+
+          printf '%s  %s\n' \
+            "$buildkit_digest" \
+            "${RUNNER_TEMP}/${buildkit_archive}" |
+            sha256sum --check --strict -
+
+          curl --fail --location --retry 3 --retry-all-errors \
+            --silent --show-error \
+            "https://github.com/rootless-containers/rootlesskit/releases/download/v${rootlesskit_version}/${rootlesskit_archive}" \
+            --output "${RUNNER_TEMP}/${rootlesskit_archive}"
+
+          printf '%s  %s\n' \
+            "$rootlesskit_digest" \
+            "${RUNNER_TEMP}/${rootlesskit_archive}" |
+            sha256sum --check --strict -
+
+          tar -xzf "${RUNNER_TEMP}/${buildkit_archive}" \
+            -C "$buildkit_directory"
+
+          tar -xzf "${RUNNER_TEMP}/${rootlesskit_archive}" \
+            -C "$rootlesskit_directory"
+
+          test -x "$buildkit_directory/bin/buildkitd"
+          test -x "$buildkit_directory/bin/buildctl"
+          test -x "$rootlesskit_directory/rootlesskit"
+
+          "$buildkit_directory/bin/buildkitd" --version
+          "$buildkit_directory/bin/buildctl" --version
+          "$rootlesskit_directory/rootlesskit" --version
+
+          echo "BUILDKIT_BIN_DIR=$buildkit_directory/bin" >> "$GITHUB_ENV"
+          echo "ROOTLESSKIT_BIN=$rootlesskit_directory/rootlesskit" >> "$GITHUB_ENV"
+
+      - name: Start rootless BuildKit daemon
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          socket="${RUNNER_TEMP}/buildkitd.sock"
+          state_directory="${RUNNER_TEMP}/buildkit-state"
+          log_file="${RUNNER_TEMP}/buildkitd.log"
+          pid_file="${RUNNER_TEMP}/buildkitd.pid"
+
+          mkdir -m 700 -p "$state_directory"
+
+          "$ROOTLESSKIT_BIN" \
+            "$BUILDKIT_BIN_DIR/buildkitd" \
+            --addr "unix://${socket}" \
+            --root "$state_directory" \
+            --oci-worker=true \
+            --oci-worker-snapshotter=native \
+            > "$log_file" 2>&1 &
+
+          buildkit_pid=$!
+          printf '%s\n' "$buildkit_pid" > "$pid_file"
+
+          for attempt in $(seq 1 60); do
+            if "$BUILDKIT_BIN_DIR/buildctl" \
+              --addr "unix://${socket}" \
+              debug workers >/dev/null 2>&1; then
+              echo "Rootless BuildKit daemon is ready."
+              break
+            fi
+
+            if ! kill -0 "$buildkit_pid" 2>/dev/null; then
+              echo "Rootless BuildKit daemon exited during startup."
+              cat "$log_file"
+              exit 1
+            fi
+
+            if [ "$attempt" -eq 60 ]; then
+              echo "Rootless BuildKit daemon did not become ready."
+              cat "$log_file"
+              exit 1
+            fi
+
+            sleep 1
+          done
+
+          echo "NEXVARIN_BUILDKIT_PATH=$BUILDKIT_BIN_DIR/buildctl" >> "$GITHUB_ENV"
+          echo "NEXVARIN_BUILDKIT_ADDRESS=unix://${socket}" >> "$GITHUB_ENV"
+
+      - name: Build and validate a real OCI archive
+        shell: bash
+        env:
+          NEXVARIN_BUILDKIT_INTEGRATION: "1"
+        run: |
+          set -euo pipefail
+
+          go test \
+            -run '^TestOperationWorkerBuildKitRootlessIntegration$' \
+            -count=1 \
+            -timeout=6m \
+            .
+
+      - name: Stop rootless BuildKit daemon
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          pid_file="${RUNNER_TEMP}/buildkitd.pid"
+
+          if [ ! -f "$pid_file" ]; then
+            echo "No BuildKit daemon PID was recorded."
+            exit 0
+          fi
+
+          buildkit_pid="$(cat "$pid_file")"
+
+          if kill -0 "$buildkit_pid" 2>/dev/null; then
+            kill -TERM "$buildkit_pid"
+
+            for attempt in $(seq 1 10); do
+              if ! kill -0 "$buildkit_pid" 2>/dev/null; then
+                break
+              fi
+
+              sleep 1
+            done
+
+            if kill -0 "$buildkit_pid" 2>/dev/null; then
+              kill -KILL "$buildkit_pid"
+            fi
+
+            wait "$buildkit_pid" 2>/dev/null || true
+          fi
+
+          echo "BuildKit daemon shutdown completed."
+
+      - name: Upload BuildKit daemon log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rootless-buildkit-daemon-log
+          path: ${{ runner.temp }}/buildkitd.log
+          if-no-files-found: ignore
+          retention-days: 7
