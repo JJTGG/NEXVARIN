@@ -6,8 +6,8 @@ import (
 
 func TestLoadDeploymentRouteIngressProcessConfig(t *testing.T) {
 	baseEnvironment := map[string]string{
-		deploymentRouteIngressCaddySocketEnv:  "/run/caddy/admin.sock",
-		deploymentRouteIngressServerNameEnv:   "nexvarin",
+		deploymentRouteIngressCaddySocketEnv:   "/run/caddy/admin.sock",
+		deploymentRouteIngressServerNameEnv:    "nexvarin",
 		deploymentRouteIngressPreviewSuffixEnv: "preview.example.test",
 	}
 
