@@ -25,6 +25,14 @@ type deploymentRouteIngressRunner struct {
 	PollInterval  time.Duration
 }
 
+type deploymentRouteIngressProvisionResult uint8
+
+const (
+	deploymentRouteIngressProvisionNoCandidate deploymentRouteIngressProvisionResult = iota
+	deploymentRouteIngressProvisioned
+	deploymentRouteIngressCandidateChanged
+)
+
 func (runner deploymentRouteIngressRunner) Run(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("deployment route ingress context is required")
@@ -96,23 +104,78 @@ func (runner deploymentRouteIngressRunner) processOneClaim(ctx context.Context) 
 		}
 		return false, fmt.Errorf("claim due deployment route: %w", err)
 	}
-	if len(claims) == 0 {
-		return false, nil
-	}
-	if len(claims) != deploymentRouteIngressClaimLimit {
+	if len(claims) > deploymentRouteIngressClaimLimit {
 		return false, errors.New("deployment route claim returned an unexpected number of routes")
 	}
-	claim := claims[0]
-	if err := runner.Reconciler.reconcileClaim(ctx, claim); err != nil {
-		if ctx.Err() != nil {
-			if retryErr := runner.Reconciler.scheduleRetry(ctx, claim, 0, "controller_cancelled"); retryErr != nil {
-				return true, errors.Join(fmt.Errorf("reconcile deployment route during shutdown: %w", err), retryErr)
+	if len(claims) == deploymentRouteIngressClaimLimit {
+		claim := claims[0]
+		if err := runner.Reconciler.reconcileClaim(ctx, claim); err != nil {
+			if ctx.Err() != nil {
+				if retryErr := runner.Reconciler.scheduleRetry(ctx, claim, 0, "controller_cancelled"); retryErr != nil {
+					return true, errors.Join(fmt.Errorf("reconcile deployment route during shutdown: %w", err), retryErr)
+				}
+				return true, nil
 			}
-			return true, nil
+			return true, fmt.Errorf("reconcile deployment route %s: %w", claim.Route.ID, err)
 		}
-		return true, fmt.Errorf("reconcile deployment route %s: %w", claim.Route.ID, err)
+		return true, nil
 	}
-	return true, nil
+
+	result, err := runner.provisionNextRoute(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, nil
+		}
+		return false, err
+	}
+
+	switch result {
+	case deploymentRouteIngressProvisionNoCandidate:
+		return false, nil
+	case deploymentRouteIngressProvisioned, deploymentRouteIngressCandidateChanged:
+		return true, nil
+	default:
+		return false, errors.New("deployment route ingress provisioning returned an unexpected result")
+	}
+}
+
+func (runner deploymentRouteIngressRunner) provisionNextRoute(
+	ctx context.Context,
+) (deploymentRouteIngressProvisionResult, error) {
+	candidate, err := findNextDeploymentWithoutRoute(ctx, runner.Pool)
+	if errors.Is(err, errDeploymentRouteCandidateNotFound) {
+		return deploymentRouteIngressProvisionNoCandidate, nil
+	}
+	if err != nil {
+		return deploymentRouteIngressProvisionNoCandidate, fmt.Errorf(
+			"discover deployment without ingress route: %w",
+			err,
+		)
+	}
+
+	_, err = createDeploymentRoute(
+		ctx,
+		runner.Pool,
+		createDeploymentRouteInput{
+			ProjectID:     candidate.ProjectID,
+			RepositoryID:  candidate.RepositoryID,
+			DeploymentID:  candidate.DeploymentID,
+			PreviewSuffix: runner.Reconciler.PreviewSuffix,
+		},
+	)
+	if err != nil {
+		if errors.Is(err, errDeploymentRouteDeploymentUnavailable) ||
+			errors.Is(err, errDeploymentRouteNotFound) {
+			return deploymentRouteIngressCandidateChanged, nil
+		}
+		return deploymentRouteIngressProvisionNoCandidate, fmt.Errorf(
+			"provision ingress route for deployment %s: %w",
+			candidate.DeploymentID,
+			err,
+		)
+	}
+
+	return deploymentRouteIngressProvisioned, nil
 }
 
 func (runner deploymentRouteIngressRunner) validate() error {
