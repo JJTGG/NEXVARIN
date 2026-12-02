@@ -303,3 +303,134 @@ func TestDeploymentRouteIngressRunnerIntegrationSerializesCompetingControllers(
 		)
 	}
 }
+
+func TestDeploymentRouteIngressRunnerIntegrationDiscardsConnectionAfterLockReleaseFailure(
+	t *testing.T,
+) {
+	fixture := newDeploymentRouteReconcileIntegrationFixture(t)
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		20*time.Second,
+	)
+	defer cancel()
+
+	baselineAcquired := fixture.pool.Stat().AcquiredConns()
+
+	connection, err := fixture.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire lock-holding connection: %v", err)
+	}
+
+	var backendPID int32
+	if err := connection.QueryRow(
+		ctx,
+		"SELECT pg_backend_pid()",
+	).Scan(&backendPID); err != nil {
+		connection.Release()
+		t.Fatalf("get lock-holding backend PID: %v", err)
+	}
+
+	lockKey := deploymentRouteCaddyScopeAdvisoryLockKey("nexvarin")
+
+	var locked bool
+	if err := connection.QueryRow(
+		ctx,
+		"SELECT pg_try_advisory_lock($1::bigint)",
+		lockKey,
+	).Scan(&locked); err != nil {
+		connection.Release()
+		t.Fatalf("acquire Caddy scope advisory lock: %v", err)
+	}
+	if !locked {
+		connection.Release()
+		t.Fatal("test connection could not acquire Caddy scope lock")
+	}
+
+	var terminated bool
+	if err := fixture.pool.QueryRow(
+		ctx,
+		"SELECT pg_terminate_backend($1)",
+		backendPID,
+	).Scan(&terminated); err != nil {
+		connection.Release()
+		t.Fatalf("terminate lock-holding PostgreSQL backend: %v", err)
+	}
+	if !terminated {
+		connection.Release()
+		t.Fatal("PostgreSQL did not terminate the lock-holding backend")
+	}
+
+	backendStopped := false
+	for {
+		var backendExists bool
+		if err := fixture.pool.QueryRow(
+			ctx,
+			`
+				SELECT EXISTS (
+					SELECT 1
+					FROM pg_stat_activity
+					WHERE pid = $1
+				)
+			`,
+			backendPID,
+		).Scan(&backendExists); err != nil {
+			connection.Release()
+			t.Fatalf("check terminated PostgreSQL backend: %v", err)
+		}
+
+		if !backendExists {
+			backendStopped = true
+			break
+		}
+
+		select {
+		case <-ctx.Done():
+			connection.Release()
+			t.Fatalf("PostgreSQL backend %d did not stop: %v", backendPID, ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	if !backendStopped {
+		connection.Release()
+		t.Fatalf("PostgreSQL backend %d is still active", backendPID)
+	}
+
+	err = releaseDeploymentRouteIngressScopeLock(
+		connection,
+		lockKey,
+	)
+	if err == nil {
+		t.Fatal("release lock error = nil, want an error for the terminated session")
+	}
+
+	if acquired := fixture.pool.Stat().AcquiredConns(); acquired != baselineAcquired {
+		t.Errorf(
+			"acquired pool connections after failed release = %d, want baseline %d",
+			acquired,
+			baselineAcquired,
+		)
+	}
+
+	replacement, err := fixture.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire replacement database connection: %v", err)
+	}
+	defer replacement.Release()
+
+	var replacementPID int32
+	if err := replacement.QueryRow(
+		ctx,
+		"SELECT pg_backend_pid()",
+	).Scan(&replacementPID); err != nil {
+		t.Fatalf("get replacement backend PID: %v", err)
+	}
+
+	if replacementPID == backendPID {
+		t.Errorf(
+			"replacement connection reused terminated backend PID %d",
+			backendPID,
+		)
+	}
+}
