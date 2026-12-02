@@ -55,8 +55,11 @@ func run() error {
 
 	databaseURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
 	if databaseURL == "" {
-		if processKind == "worker" {
-			return errors.New("DATABASE_URL is required in worker mode")
+		if processKind == "worker" || processKind == "ingress" {
+			return fmt.Errorf(
+				"DATABASE_URL is required in %s mode",
+				processKind,
+			)
 		}
 
 		slog.Warn(
@@ -87,11 +90,14 @@ func run() error {
 		defer pool.Close()
 	}
 
-	if processKind == "worker" {
+	switch processKind {
+	case "worker":
 		return runOperationWorkerProcess(pool)
+	case "ingress":
+		return runDeploymentRouteIngressProcess(pool)
+	default:
+		return runControlAPIProcess(pool)
 	}
-
-	return runControlAPIProcess(pool)
 }
 
 func operationProcessKindFromEnvironment() (string, error) {
@@ -104,11 +110,11 @@ func operationProcessKindFromEnvironment() (string, error) {
 	}
 
 	switch processKind {
-	case "api", "worker":
+	case "api", "worker", "ingress":
 		return processKind, nil
 	default:
 		return "", errors.New(
-			"NEXVARIN_PROCESS must be either api or worker",
+			"NEXVARIN_PROCESS must be either api, worker, or ingress",
 		)
 	}
 }
