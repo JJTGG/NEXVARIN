@@ -35,6 +35,7 @@ jobs:
 
           sudo apt-get update
           sudo apt-get install --yes \
+            apparmor \
             ca-certificates \
             curl \
             runc \
@@ -68,6 +69,21 @@ jobs:
           command -v newuidmap
           command -v newgidmap
           command -v runc
+          command -v apparmor_parser
+
+          if [ ! -r /sys/kernel/security/apparmor/profiles ]; then
+            echo "AppArmor profile interface is unavailable."
+            exit 1
+          fi
+
+          apparmor_userns_restriction="$(
+            sysctl -n kernel.apparmor_restrict_unprivileged_userns
+          )"
+
+          if [ "$apparmor_userns_restriction" != "1" ]; then
+            echo "Expected Ubuntu's AppArmor user namespace restriction to be enabled."
+            exit 1
+          fi
 
       - name: Download and verify pinned BuildKit and RootlessKit
         shell: bash
@@ -122,8 +138,42 @@ jobs:
           "$buildkit_directory/bin/buildctl" --version
           "$rootlesskit_directory/rootlesskit" --version
 
+          sudo install -m 0755 \
+            "$rootlesskit_directory/rootlesskit" \
+            /usr/local/bin/rootlesskit
+
           echo "BUILDKIT_BIN_DIR=$buildkit_directory/bin" >> "$GITHUB_ENV"
-          echo "ROOTLESSKIT_BIN=$rootlesskit_directory/rootlesskit" >> "$GITHUB_ENV"
+          echo "ROOTLESSKIT_BIN=/usr/local/bin/rootlesskit" >> "$GITHUB_ENV"
+
+      - name: Allow RootlessKit user namespaces through AppArmor
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          profile_path="/etc/apparmor.d/usr.local.bin.rootlesskit"
+
+          sudo tee "$profile_path" >/dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          /usr/local/bin/rootlesskit flags=(unconfined) {
+            userns,
+
+            include if exists <local/usr.local.bin.rootlesskit>
+          }
+          EOF
+
+          sudo apparmor_parser --replace "$profile_path"
+
+          if ! sudo grep -Fq \
+            '/usr/local/bin/rootlesskit' \
+            /sys/kernel/security/apparmor/profiles; then
+            echo "RootlessKit AppArmor profile was not loaded."
+            exit 1
+          fi
+
+          echo "RootlessKit-specific AppArmor profile loaded."
+          echo "System-wide AppArmor user namespace restriction remains enabled."
 
       - name: Start rootless BuildKit daemon
         shell: bash
