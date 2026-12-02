@@ -23,6 +23,9 @@ var (
 	errDeploymentRouteOutcomeUnknown = errors.New(
 		"deployment route creation transaction outcome is unknown",
 	)
+	errDeploymentRouteCandidateNotFound = errors.New(
+		"no eligible deployment without a route was found",
+	)
 )
 
 type deploymentRouteRecord struct {
@@ -43,6 +46,12 @@ type deploymentRouteRecord struct {
 	LastReconciledAt      *time.Time `json:"lastReconciledAt,omitempty"`
 	CreatedAt             time.Time  `json:"createdAt"`
 	UpdatedAt             time.Time  `json:"updatedAt"`
+}
+
+type deploymentRouteCandidate struct {
+	ProjectID    string
+	RepositoryID string
+	DeploymentID string
 }
 
 type createDeploymentRouteInput struct {
@@ -76,6 +85,72 @@ const deploymentRouteRecordColumns = `
 	created_at,
 	updated_at
 `
+
+// findNextDeploymentWithoutRoute returns the oldest eligible deployment
+// that does not yet have a durable ingress route.
+//
+// Discovery is read-only. Route creation remains the responsibility of
+// createDeploymentRoute, which independently validates deployment ownership
+// and eligibility within its transaction.
+func findNextDeploymentWithoutRoute(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+) (deploymentRouteCandidate, error) {
+	var candidate deploymentRouteCandidate
+
+	if ctx == nil {
+		return candidate, errors.New(
+			"deployment route discovery context is required",
+		)
+	}
+
+	if pool == nil {
+		return candidate, errors.New(
+			"deployment route discovery database pool is required",
+		)
+	}
+
+	err := pool.QueryRow(
+		ctx,
+		`
+			SELECT
+				deployment.project_id::text,
+				deployment.repository_id::text,
+				deployment.id::text
+			FROM deployments AS deployment
+			WHERE deployment.desired_state = 'active'
+			  AND deployment.observed_state = 'ready'
+			  AND deployment.deleted_at IS NULL
+			  AND deployment.upstream_address IS NOT NULL
+			  AND NOT EXISTS (
+				  SELECT 1
+				  FROM deployment_routes AS route
+				  WHERE route.deployment_id = deployment.id
+			  )
+			ORDER BY
+				deployment.created_at,
+				deployment.id
+			LIMIT 1
+		`,
+	).Scan(
+		&candidate.ProjectID,
+		&candidate.RepositoryID,
+		&candidate.DeploymentID,
+	)
+
+	if errors.Is(err, pgx.ErrNoRows) {
+		return deploymentRouteCandidate{}, errDeploymentRouteCandidateNotFound
+	}
+
+	if err != nil {
+		return deploymentRouteCandidate{}, fmt.Errorf(
+			"discover deployment without route: %w",
+			err,
+		)
+	}
+
+	return candidate, nil
+}
 
 // createDeploymentRoute creates the durable route resource for a deployment.
 //
