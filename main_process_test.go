@@ -27,6 +27,11 @@ func TestOperationProcessKindFromEnvironment(t *testing.T) {
 			want:  "worker",
 		},
 		{
+			name:  "accepts ingress mode",
+			value: "ingress",
+			want:  "ingress",
+		},
+		{
 			name:  "trims whitespace",
 			value: " worker ",
 			want:  "worker",
