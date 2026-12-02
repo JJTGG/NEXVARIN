@@ -3,7 +3,7 @@
 
 **Project:** NEXVARIN  
 **Document:** Multi-Process Integration Test Contract  
-**Revision:** 0.1  
+**Revision:** 0.2  
 **Status:** Proposed  
 **Scope:** Initial controlled build-to-preview deployment lifecycle  
 **Target:** GitHub Actions Linux runner
@@ -12,32 +12,34 @@
 
 This document defines the integration-test contract for verifying that the NEXVARIN API, operation worker, and ingress controller operate together as independent operating-system processes.
 
-Existing component and integration tests establish important individual capabilities. They do not establish that the complete executable system can accept an operation, build an artifact, deploy it, activate a preview route, recover from process failures, and shut down cleanly.
+Existing component and integration tests establish individual capabilities. They do not establish that the complete executable system can accept an operation, build an artifact, deploy it, activate a preview route, recover from process failures, and shut down cleanly.
 
-The integration harness must exercise the actual compiled NEXVARIN executable and its configured process modes.
+The harness must exercise the actual compiled NEXVARIN executable and its configured process modes.
 
 It must not replace production interfaces with test-only shortcuts or weaken production validation to accommodate the test environment.
 
-This document governs the proposed test harness. It does not approve changes to production architecture, deployment configuration, or security policy.
+This document governs the proposed test harness. It does not approve production implementation changes or amend the status of ADR 0003.
 
 ## 2. Acceptance Objective
 
 The primary acceptance path is:
 
-1. An authorized client submits a build or deployment request through the API.
+1. An authorized client submits a build operation through the API.
 2. The API validates the request and persists a durable operation.
 3. The worker claims the operation.
 4. The worker retrieves the registered repository revision through the normal source-checkout implementation.
 5. BuildKit builds the source and exports an OCI artifact.
 6. NEXVARIN validates and records the artifact.
-7. The worker deploys that artifact through the existing rootless Podman runtime.
-8. The runtime health check confirms the application is ready.
-9. Durable deployment and route state becomes eligible for ingress activation.
-10. The ingress process claims the route and revalidates current desired state and deployment eligibility.
-11. Caddy receives the targeted route mutation.
-12. The ingress controller reads back and verifies the exact active route.
-13. PostgreSQL records the confirmed route observation and preview-address projection.
-14. An HTTP request through Caddy reaches the deployed application and returns the expected response.
+7. The client retrieves the verified artifact through the API.
+8. The client submits a separate deployment operation referencing that artifact.
+9. The worker deploys the artifact through the existing rootless Podman runtime.
+10. The runtime verifies application readiness and persists the canonical loopback upstream.
+11. Ingress discovers the eligible deployment and provisions its missing durable route record.
+12. Ingress claims the route and independently revalidates deployment eligibility.
+13. Caddy receives the targeted route mutation.
+14. Ingress reads back and verifies the exact active route.
+15. PostgreSQL records the confirmed route observation and preview-address projection.
+16. An HTTP request through Caddy reaches the deployed application and returns the expected response.
 
 The test is accepted only when the complete path succeeds.
 
@@ -50,7 +52,7 @@ The harness must preserve these boundaries:
 - PostgreSQL remains authoritative for durable desired state and operation history.
 - The API accepts requests and manages control-plane interactions. It does not execute builds or mutate Caddy configuration.
 - The operation worker executes builds and manages application deployments. It does not receive Caddy administration access.
-- The ingress controller reconciles durable route state against Caddy's active configuration. It does not execute builds or manage application containers.
+- The ingress controller provisions missing route records and reconciles durable route state against Caddy's active configuration. It does not execute builds or manage application containers.
 - BuildKit produces the OCI artifact consumed by the deployment pipeline.
 - Podman deploys the artifact produced by NEXVARIN's BuildKit executor.
 - Caddy proxies to the exact verified loopback upstream persisted for the deployment.
@@ -63,8 +65,6 @@ The harness must not directly call internal Go functions to simulate successful 
 
 ## 4. Test Topology
 
-The test environment contains:
-
 ### 4.1 NEXVARIN processes
 
 Three independent instances of the compiled NEXVARIN executable:
@@ -73,11 +73,9 @@ Three independent instances of the compiled NEXVARIN executable:
 |---|---|---|
 | API | `api` | HTTP API and control-plane requests |
 | Worker | `worker` | Durable operation execution, builds and deployments |
-| Ingress | `ingress` | Durable deployment-route reconciliation |
+| Ingress | `ingress` | Route provisioning and reconciliation |
 
 Each process receives its own environment configuration and operating-system process identity.
-
-The processes may share the same test database and host network namespace, subject to their existing connection and security contracts.
 
 ### 4.2 Supporting services
 
@@ -89,9 +87,7 @@ The processes may share the same test database and host network namespace, subje
 | Caddy | Preview ingress and active-route verification |
 | HTTPS Git fixture | Controlled repository source retrieval |
 
-Every service must be isolated to the test execution.
-
-Temporary state must not be reused across independent test runs.
+Every service must be isolated to the test execution. Temporary state must not be reused across independent test runs.
 
 ### 4.3 Test orchestrator
 
@@ -99,8 +95,7 @@ A test orchestrator supervises the complete environment.
 
 It is responsible for:
 
-- Provisioning dependencies.
-- Applying database migrations.
+- Provisioning dependencies and applying database migrations.
 - Preparing the source fixture.
 - Starting supporting services.
 - Starting and observing NEXVARIN processes.
@@ -110,7 +105,9 @@ It is responsible for:
 - Collecting bounded diagnostic logs.
 - Cleaning up child processes, temporary directories, certificates, sockets and runtime resources.
 
-The orchestrator must distinguish a child process that started from one that is actually ready to perform its assigned work.
+The orchestrator must distinguish process liveness from readiness to perform assigned work.
+
+The orchestrator is a test supervisor. Its existence does not establish that NEXVARIN has a production process supervisor.
 
 ## 5. Controlled HTTPS Git Fixture
 
@@ -118,23 +115,23 @@ The orchestrator must distinguish a child process that started from one that is 
 
 The worker's normal source-checkout implementation must retrieve a controlled, immutable Git revision through HTTPS.
 
-The fixture must use the existing production repository registration, URL validation, revision validation, Git fetch and detached-checkout paths.
+The fixture must exercise the existing production repository registration, URL validation, revision validation, Git fetch and detached-checkout paths.
 
-Production validation must not be weakened to permit local filesystem repositories, insecure HTTP, literal-IP repository URLs, localhost URLs, or embedded credentials.
+Production validation must not be weakened to permit local filesystem repositories, insecure HTTP, literal-IP repository URLs, localhost URLs, embedded credentials, or the Git file protocol.
 
 ### 5.2 Fixture identity
 
-The proposed fixture hostname is:
+Proposed fixture hostname:
 
 `nexvarin-fixture.test`
 
-The proposed repository URL is:
+Proposed repository URL:
 
 `https://nexvarin-fixture.test/fixture.git`
 
 The hostname must resolve exclusively to loopback inside the disposable runner.
 
-The fixture must serve HTTPS on the standard port 443 because the production URL contract permits only the default HTTPS port.
+The fixture must serve HTTPS on standard port 443 because the production URL contract permits only the default HTTPS port.
 
 The fixture must not be accessible through a public interface.
 
@@ -146,15 +143,22 @@ The certificate must:
 
 - Include the fixture hostname in its subject alternative names.
 - Be valid for the complete test execution.
-- Be installed only into the worker process's Git trust configuration.
+- Be trusted only by the worker's Git subprocess.
 - Never be included in production application artifacts or configuration.
 - Be removed during cleanup.
 
-The worker's Git process must receive the appropriate CA configuration through a narrowly scoped environment variable or equivalent supported mechanism.
+The existing Git subprocess deliberately discards arbitrary inherited environment variables and disables system and global Git configuration. Merely setting `GIT_SSL_CAINFO` in the worker's environment is therefore insufficient.
 
-The harness must not disable TLS certificate verification.
+The proposed implementation is an explicit, validated source-checkout configuration option. It must pass the CA file to Git through a command-scoped configuration setting, such as `http.sslCAInfo`, while keeping certificate verification enabled.
 
-The harness must not globally replace or weaken the runner's system trust store.
+The configuration must not:
+
+- Re-enable arbitrary inherited Git configuration.
+- Modify the runner's global trust store.
+- Disable TLS verification.
+- Apply the test CA to unrelated processes.
+
+The exact configuration interface and validation rules must be inspected and approved before implementation.
 
 ### 5.4 Repository contents
 
@@ -162,23 +166,19 @@ The fixture repository must contain:
 
 - A minimal application with a deterministic HTTP response.
 - A Dockerfile compatible with the existing BuildKit executor.
-- Any required application source and static assets.
+- Required application source and static assets.
 - A predictable health endpoint.
 - A fixture-specific expected response.
 
-The fixture must be committed to Git before the test begins.
+The fixture must be committed before the test begins. The test must record and use the exact immutable commit identifier.
 
-The test must record and use the exact immutable commit identifier.
-
-The worker must verify that the checked-out commit matches the requested revision through its existing checkout implementation.
-
-The fixture must not change during a test run.
+The worker must verify that the checked-out commit matches the requested revision.
 
 ### 5.5 HTTPS server implementation
 
 The server must provide the Git smart HTTP operations required by the existing checkout implementation.
 
-The selected implementation must:
+It must:
 
 - Serve only the fixture repository.
 - Reject unexpected repository paths.
@@ -188,31 +188,207 @@ The selected implementation must:
 - Use the temporary test certificate.
 - Produce bounded diagnostic logs.
 
-The specific HTTP server and CGI integration mechanism remain an implementation choice until its operational and security requirements have been verified.
+The specific server and CGI implementation remain open until its operational and security requirements are verified.
 
-The harness must not introduce an unreviewed third-party Git server dependency merely for convenience.
+Binding to port 443 must be tested with the narrowest required capability. Do not run the complete test suite as root merely to make the fixture work.
 
-## 6. Process Configuration
+## 6. Database Fixture and API Workflow
 
-The harness must use the actual process-selection mechanism.
+### 6.1 Permitted database seeding
 
-The three child processes must be started with:
+The current API does not provide project or repository registration endpoints. The harness may therefore seed only the minimum prerequisite records:
 
-`NEXVARIN_PROCESS=api`
+- A project owned by the configured API subject.
+- A registered repository belonging to that project.
 
-`NEXVARIN_PROCESS=worker`
+The project and repository must have the active state required by the existing operation-creation contract.
 
-`NEXVARIN_PROCESS=ingress`
+The registered repository must use the controlled HTTPS fixture URL.
+
+The harness must not directly insert or manufacture:
+
+- Operation records.
+- Outbox events.
+- Build artifacts.
+- Deployment records.
+- Deployment route records.
+- Successful worker or ingress observations.
+
+Those records must be created by their normal production paths.
+
+### 6.2 Authentication
+
+The API must be exercised using its existing static bearer authentication.
+
+The test configures:
+
+- `NEXVARIN_API_TOKEN`
+- `NEXVARIN_API_SUBJECT`
+
+The token must satisfy the existing minimum length and token-character validation.
+
+The subject must own the seeded project.
+
+The test must exercise an unauthorized request and verify that it is rejected. It must not bypass authentication or authorization by writing operations directly to PostgreSQL.
+
+Test credentials must be generated for the test execution and must never be committed or logged.
+
+### 6.3 Build operation
+
+The harness submits an authenticated request to:
+
+`POST /v1/projects/{projectId}/repositories/{repositoryId}/operations`
+
+The request must include:
+
+- `Authorization: Bearer <test-token>`
+- `Content-Type: application/json`
+- A unique `Idempotency-Key`
+
+The build request body follows the existing operation contract:
+
+`{"operationType":"build","sourceRevision":"<immutable-commit-id>"}`
+
+The harness must verify durable acceptance and then observe the operation through the supported operation inspection API.
+
+The worker must perform the actual source retrieval and BuildKit build.
+
+### 6.4 Artifact retrieval
+
+After the build operation reaches its successful terminal state, the harness retrieves verified artifacts through:
+
+`GET /v1/projects/{projectId}/repositories/{repositoryId}/artifacts`
+
+The harness must select the artifact associated with the tested build operation and verify its source revision, artifact kind, digest and verification status.
+
+It must not obtain an artifact identity by querying internal worker memory or by manufacturing an artifact record.
+
+### 6.5 Deployment operation
+
+Deployment is a separate API operation.
+
+The harness submits another authenticated request to the same repository operations endpoint using the existing deployment request contract:
+
+`{"operationType":"deploy","artifactId":"<verified-artifact-id>","applicationPort":<fixture-port>}`
+
+The application port must match the fixture application and satisfy the existing request validation.
+
+The harness must observe the deployment operation through the supported API.
+
+The deployment worker must create and update the durable deployment record through its normal execution path.
+
+### 6.6 Operation observation
+
+The harness may use the existing operation inspection endpoint:
+
+`GET /v1/operations/{operationId}`
+
+Polling must be bounded and use observable operation state. A timeout must not be interpreted as proof that an external action did not complete.
+
+The harness must distinguish operation acceptance from operation completion.
+
+## 7. Ingress Route Provisioning
+
+### 7.1 Current implementation boundary
+
+The existing route store provides `createDeploymentRoute`, which:
+
+- Allocates a hostname beneath the configured preview suffix.
+- Uses the complete deployment UUID.
+- Enforces immutable route identity and hostname.
+- Enforces one route per deployment.
+- Uses a deployment-row lock during route creation.
+- Recovers from concurrent creation through the unique deployment constraint.
+- Creates a pending route record without changing Caddy configuration or the deployment preview-address projection.
+
+The existing ingress runner claims and reconciles existing route records. It does not currently discover deployments that have no route record.
+
+This missing production path is an implementation blocker for honest end-to-end acceptance.
+
+### 7.2 Proposed ownership
+
+Ingress must own preview route provisioning.
+
+The deployment worker must remain independent of Caddy and preview-domain configuration.
+
+The ingress process already receives the configured preview suffix. It should use that configuration when invoking the existing route-creation function.
+
+The test must not create route records directly in PostgreSQL to bypass this missing lifecycle.
+
+### 7.3 Proposed discovery cycle
+
+The proposed ingress discovery cycle must:
+
+1. Find deployments with `desired_state = active`.
+2. Require `observed_state = ready`.
+3. Require that the deployment is not deleted.
+4. Require a non-null persisted upstream address.
+5. Exclude deployments that already have a route record.
+6. Select candidates deterministically and process them in bounded batches.
+7. Call `createDeploymentRoute` with the deployment's project, repository and deployment identities and the configured preview suffix.
+8. Allow the existing route store to enforce ownership, immutable identity and idempotency.
+9. Claim due routes through the existing durable lease mechanism.
+10. Reconcile each claimed route through the existing Caddy adapter.
+
+The discovery query is a candidate selector, not authorization to install a route.
+
+The route-creation transaction must remain responsible for validating deployment ownership and desired-state eligibility.
+
+### 7.4 Concurrency and state changes
+
+The current ingress runner obtains a PostgreSQL advisory lock scoped to the configured Caddy server before processing a route.
+
+The proposed discovery cycle should run within that existing per-server controller scope.
+
+The existing unique constraint and idempotent route-creation function remain necessary because database uniqueness must not depend solely on an advisory lock.
+
+Discovery and route creation must not hold deployment or route row locks across Caddy Admin API calls.
+
+The existing reconciliation preflight must remain authoritative before external mutation. It rechecks:
+
+- Route identity and desired generation.
+- Lease ownership.
+- Deployment desired state.
+- Deployment observed state.
+- Deletion state.
+- Current verified upstream address.
+
+If deployment readiness or upstream state changes after discovery, ingress must not activate a route using the stale snapshot.
+
+The database trigger that advances route generations remains a wake-up mechanism for routes that already exist. Periodic discovery is separately responsible for finding eligible deployments without route records.
+
+### 7.5 Activation requirements
+
+Ingress may install a route only when the existing reconciliation eligibility conditions hold.
+
+It must:
+
+- Read the current Caddy configuration scope and ETag.
+- Apply only the intended NEXVARIN-owned route mutation.
+- Read back the active configuration.
+- Verify the exact route identity, hostname and upstream.
+- Record the confirmed observation against the correct generation.
+- Update the deployment preview-address projection only after verified activation.
+
+Unrelated operator-owned Caddy configuration must remain unchanged.
+
+## 8. Process Configuration and Startup
+
+The harness must use the actual process-selection mechanism:
+
+- `NEXVARIN_PROCESS=api`
+- `NEXVARIN_PROCESS=worker`
+- `NEXVARIN_PROCESS=ingress`
 
 Each process receives only the environment variables required for its responsibility.
 
 ### API
 
-The API process receives its database configuration and required authentication and listener configuration.
+The API receives its database configuration, listener configuration and test authentication credentials.
 
-The test must use the existing API authorization contract.
+The test uses the existing API authorization and request contracts.
 
-It must not bypass authentication by inserting operations directly into PostgreSQL.
+The API's existing `/health/live` and `/health/ready` endpoints may be used for API liveness and database readiness. Database readiness does not prove that the worker or ingress process is ready.
 
 ### Worker
 
@@ -222,7 +398,7 @@ The worker receives:
 - BuildKit executable and address.
 - Artifact directory.
 - Podman executable and required runtime configuration.
-- Controlled Git fixture trust configuration.
+- The explicitly configured Git fixture CA file.
 - Existing worker identity and lease configuration where applicable.
 
 The worker must use the normal registered repository and immutable revision path.
@@ -237,21 +413,13 @@ The ingress process receives:
 - Preview hostname suffix.
 - Ingress worker identity.
 
-The ingress process must use the existing Caddy adapter and route reconciler.
+It must use the existing Caddy adapter and route reconciler.
 
 It must not receive BuildKit or Podman administrative capabilities.
 
-### Configuration isolation
+### Startup sequence
 
-Secrets, credentials, and test-only trust material must not be written to committed workflow files or logged.
-
-The harness must not reuse production credentials.
-
-## 7. Startup Ordering
-
-The orchestrator must start dependencies before the NEXVARIN processes.
-
-The proposed startup sequence is:
+The orchestrator must:
 
 1. Create the isolated temporary workspace.
 2. Start PostgreSQL.
@@ -261,74 +429,77 @@ The proposed startup sequence is:
 6. Start rootless BuildKit and verify worker availability.
 7. Start Caddy with an isolated configuration and Unix administration socket.
 8. Verify the Caddy server and NEXVARIN namespace anchor.
-9. Start the API process and verify readiness.
-10. Start the worker process and verify process health.
-11. Start the ingress process and verify process health.
-12. Confirm all three processes remain alive before submitting operations.
+9. Seed the minimum project and repository records.
+10. Start the API and verify API readiness.
+11. Start the worker and verify process liveness.
+12. Start ingress and verify process liveness.
+13. Confirm that all three processes remain alive before submitting operations.
 
-Readiness must be based on observable behavior rather than fixed sleeps.
+Worker and ingress do not currently expose dedicated readiness endpoints. The harness must not invent them or redefine API readiness.
 
-A timeout must produce a bounded diagnostic failure containing the relevant process or service logs.
+Their readiness must be established through actual behavior and the end-to-end acceptance path.
 
-## 8. End-to-End Acceptance
+Readiness checks must use observable behavior rather than fixed sleeps. Timeouts must produce bounded diagnostics.
 
-### 8.1 API acceptance
+## 9. End-to-End Acceptance
 
-The orchestrator submits an authenticated request through the real API.
+### 9.1 API acceptance
 
-It verifies:
+Verify that:
 
-- The API accepts the valid request.
-- The operation receives a durable identity.
-- The operation is persisted in PostgreSQL.
-- Invalid or unauthorized requests are rejected.
-- The operation can be observed through the supported API contract.
+- Valid authenticated requests are accepted.
+- Unauthorized requests are rejected.
+- Project ownership and repository membership are enforced.
+- Idempotency replay does not create another logical operation.
+- Operation creation is durable.
+- The operation can be observed through the supported API.
 
-### 8.2 Source retrieval and build acceptance
+### 9.2 Source retrieval and build
 
-The worker must:
+Verify that the worker:
 
-- Claim the durable operation.
-- Retrieve the registered fixture repository through HTTPS.
-- Verify the requested immutable revision.
-- Build the fixture through the existing BuildKit executor.
-- Export the OCI artifact.
-- Pass the artifact through the existing OCI archive validation.
-- Persist the expected artifact identity and metadata.
+- Claims the durable build operation.
+- Retrieves the registered fixture repository through HTTPS.
+- Verifies the requested immutable revision.
+- Uses the controlled CA without weakening TLS verification.
+- Builds through the existing BuildKit executor.
+- Exports the OCI artifact.
+- Passes the artifact through the existing archive validation.
+- Persists the expected artifact identity and metadata.
 
 The test must establish that the deployed artifact originated from the expected fixture revision.
 
-### 8.3 Deployment acceptance
+### 9.3 Artifact-to-deployment path
 
-The worker must:
+Verify that the worker:
 
-- Consume the BuildKit-produced OCI artifact.
-- Deploy it using the existing rootless Podman runtime.
-- Persist the deployment lifecycle state.
-- Bind the application only to the required loopback interface.
-- Verify application readiness through the configured health check.
+- Receives the deployment operation through the durable queue.
+- Loads the verified BuildKit-produced artifact.
+- Deploys that artifact through the existing rootless Podman runtime.
+- Persists the deployment lifecycle state.
+- Binds the application only to the required loopback interface.
+- Verifies application readiness through the configured health check.
+- Persists the canonical verified upstream address.
 
-The test must inspect the actual runtime configuration and not infer loopback-only exposure from a successful HTTP response.
+The test must inspect actual runtime configuration. A successful HTTP response alone does not prove loopback-only exposure.
 
-### 8.4 Ingress acceptance
+### 9.4 Route provisioning and activation
 
-The ingress controller must:
+Verify that ingress:
 
-- Discover the durable route requiring reconciliation.
-- Claim the current route generation.
-- Revalidate lease ownership and deployment eligibility.
-- Read the current Caddy configuration scope and ETag.
-- Apply only the intended NEXVARIN-owned route mutation.
-- Read back the active configuration.
-- Verify the exact route identity, hostname and upstream.
-- Record the confirmed observation against the correct generation.
-- Update the deployment preview-address projection only after verified activation.
+- Discovers the ready deployment without an existing route record.
+- Provisions its route through `createDeploymentRoute`.
+- Does not seed or directly insert the route in the test database.
+- Claims the route through the durable lease mechanism.
+- Revalidates current deployment eligibility.
+- Reads and conditionally mutates the intended Caddy namespace.
+- Verifies the active configuration by read-back.
+- Records the confirmed route generation and observation.
+- Updates the preview-address projection only after verified activation.
 
-The test must verify that unrelated operator-owned Caddy configuration remains unchanged.
+### 9.5 External request acceptance
 
-### 8.5 External request acceptance
-
-The orchestrator must send an HTTP request through Caddy using the expected preview hostname.
+The orchestrator sends an HTTP request through Caddy using the expected preview hostname.
 
 It must verify:
 
@@ -336,45 +507,37 @@ It must verify:
 - The hostname selects the intended NEXVARIN route.
 - The request reaches the expected loopback application upstream.
 - The application returns the fixture-specific response.
-- The route identity and database observation correspond to the same deployment.
+- The route identity, deployment identity and database observation correspond to the same deployment.
 
-A direct request to the Podman upstream does not satisfy this acceptance criterion.
+A direct request to the Podman upstream does not satisfy this criterion.
 
-## 9. Process Supervision and Failure Recovery
+## 10. Process Supervision and Failure Recovery
 
-The harness must verify the restart contract without claiming to validate a production service manager.
+The harness must verify the process restart contract without claiming to validate a production service manager.
 
-The orchestrator is a test supervisor. It must be capable of terminating a child process, detecting its exit and restarting it with the intended configuration.
+The test orchestrator must be capable of terminating a child process, detecting its exit and restarting it with the intended configuration.
 
-The following scenarios are required.
+### API termination
 
-### 9.1 API termination
+Terminate the API while worker and ingress remain running.
 
-Terminate the API process while worker and ingress remain running.
+Verify that the API exits, the other processes remain operational, the orchestrator detects the exit, and restarting the API restores request handling without losing durable state.
 
-Verify that:
+### Worker termination
 
-- The API process exits.
-- The worker and ingress remain operational.
-- The orchestrator detects the API exit.
-- Restarting the API restores request handling.
-- Existing durable operations and route state remain intact.
-
-### 9.2 Worker termination
-
-Terminate the worker during a build or deployment operation.
+Terminate the worker during a build or deployment.
 
 Verify that:
 
-- The worker exits.
-- Durable operation state is not falsely reported as successful.
-- Restarting the worker allows the existing recovery and retry mechanisms to operate.
-- The operation does not produce an untracked duplicate deployment.
-- Any uncertain external outcome is reconciled before another action is attempted.
+- The operation is not falsely reported as successful.
+- Durable state remains recoverable.
+- Restarting the worker allows the existing retry and recovery mechanisms to operate.
+- An uncertain runtime outcome is reconciled before another action is attempted.
+- No untracked duplicate deployment remains.
 
 The test must distinguish termination before an external action from termination after an external action may already have completed.
 
-### 9.3 Ingress termination
+### Ingress termination
 
 Terminate ingress during route reconciliation.
 
@@ -387,29 +550,19 @@ Verify that:
 - An uncertain mutation does not produce an unsafe blind replay.
 - Preview-address state is not advanced without verified active configuration.
 
-### 9.4 Caddy unavailability
+### Caddy unavailability
 
 Make the Caddy administration service unavailable during reconciliation.
 
-Verify that:
+Verify that ingress does not record an unverified activation or removal, the route remains recoverable, and the controller resumes after Caddy becomes available.
 
-- Ingress does not record an unverified route activation or removal.
-- The route remains eligible for recovery.
-- The controller resumes after Caddy becomes available.
-- Active configuration is read back before convergence is recorded.
-
-### 9.5 PostgreSQL unavailability
+### PostgreSQL unavailability
 
 Interrupt database access while processes are running.
 
-Verify that:
+Verify that processes do not falsely report durable operations as completed, database failures follow the existing process error contract, and recovery does not create duplicate or inconsistent operations.
 
-- Processes do not falsely report durable operations as completed.
-- Database errors are surfaced through the existing process error contract.
-- Processes recover or return operational errors according to their defined behavior.
-- Reconnection does not create duplicate or inconsistent operations.
-
-### 9.6 Shutdown and cancellation
+### Shutdown and cancellation
 
 Send SIGTERM to each process.
 
@@ -419,23 +572,23 @@ Verify that:
 - Active work follows its documented cancellation and recovery behavior.
 - Database connections and external clients are released.
 - The process exits within its defined shutdown bound.
-- No child process is left running unintentionally.
+- No test-owned child process remains unintentionally active.
 
-The existing shutdown timeout must be treated as a real acceptance boundary.
+The existing shutdown timeout is an acceptance boundary.
 
-## 10. Failure Injection and Determinism
+## 11. Failure Injection and Determinism
 
 Failure tests must be repeatable.
 
 The orchestrator must control the point at which a process is terminated or a dependency becomes unavailable.
 
-It must avoid relying on arbitrary timing assumptions.
+It must avoid arbitrary timing assumptions.
 
-Where an external operation has an uncertain outcome, the test must establish whether the action completed by inspecting the authoritative external state.
+Where an external operation has an uncertain outcome, the test must inspect the authoritative external state before deciding whether an action completed.
 
 A timeout is not proof that an operation did not complete.
 
-The harness must preserve the distinction between:
+Assertions must preserve the distinction between:
 
 - Desired database state.
 - Observed database state.
@@ -443,9 +596,9 @@ The harness must preserve the distinction between:
 - Actual Podman runtime state.
 - Actual Caddy active configuration.
 
-Test assertions must use the appropriate source of truth for each claim.
+Each claim must be verified against the appropriate source of truth.
 
-## 11. Cleanup and Resource Ownership
+## 12. Cleanup and Resource Ownership
 
 Every resource created by the harness must have an explicit owner and cleanup path.
 
@@ -463,21 +616,15 @@ The orchestrator must track:
 - Artifact directories and logs.
 - Temporary hostname configuration.
 
-Cleanup must run even when:
-
-- An assertion fails.
-- A child process exits unexpectedly.
-- A dependency fails to start.
-- The test times out.
-- A restart scenario fails.
+Cleanup must run after assertion failures, unexpected child exits, dependency startup failures, timeouts and restart failures.
 
 Cleanup must not terminate unrelated runner processes or delete unrelated Podman resources.
 
-The harness must identify resources by test-owned names or isolated directories rather than broad system-wide cleanup commands.
+Resources must be identified by test-owned names or isolated directories rather than broad system-wide cleanup commands.
 
-The test must report cleanup failures separately from the original test failure.
+Cleanup failures must be reported separately from the original test failure.
 
-## 12. Security Requirements
+## 13. Security Requirements
 
 The integration environment is disposable and must not weaken production boundaries.
 
@@ -485,7 +632,8 @@ The following are prohibited:
 
 - Disabling Git TLS verification.
 - Weakening production repository URL validation.
-- Enabling file-protocol Git checkout in production.
+- Enabling Git file-protocol checkout in production.
+- Inheriting arbitrary Git configuration into the restricted subprocess.
 - Exposing the Caddy administration API on a public interface.
 - Giving the worker Caddy administration access.
 - Giving application containers access to host administrative sockets.
@@ -496,15 +644,15 @@ The following are prohibited:
 - Reusing production credentials or certificates.
 - Treating the disposable CI runner's security configuration as a production deployment recommendation.
 
-The current RootlessKit-specific AppArmor exception is limited to the disposable CI feasibility environment. Its `unconfined` profile semantics must not be represented as a restrictive sandbox.
+The existing RootlessKit-specific AppArmor exception is limited to the disposable CI feasibility environment. Its `unconfined` profile semantics must not be represented as a restrictive sandbox.
 
-Any changes to the test runner's security policy must be documented and reviewed independently.
+Any changes to test-runner security policy must be documented and reviewed independently.
 
-## 13. CI Workflow Boundaries
+## 14. CI Workflow Boundaries
 
 The multi-process integration harness must initially run in a dedicated workflow.
 
-The existing main NEXVARIN validation workflow must remain independently useful and must not become dependent on a long-running multi-process test during initial development.
+The existing main NEXVARIN validation workflow must remain independently useful.
 
 The dedicated workflow must:
 
@@ -514,58 +662,66 @@ The dedicated workflow must:
 - Resolve Go dependencies before running integration tests.
 - Use isolated temporary resources.
 - Run the complete integration test with an explicit opt-in environment variable.
-- Preserve logs and relevant failure diagnostics.
+- Preserve bounded logs and relevant failure diagnostics.
 - Enforce a bounded overall timeout.
-- Clean up all resources through unconditional cleanup steps.
+- Clean up resources through unconditional cleanup steps.
 
 The harness must not silently skip required acceptance tests and report success.
 
 A skipped test must be distinguishable from a passed test.
 
-## 14. Acceptance Matrix
+The workflow must report whether the test actually exercised the complete build-to-preview path.
+
+## 15. Acceptance Matrix
 
 | ID | Acceptance requirement | Required evidence |
 |---|---|---|
-| MP-01 | All three processes start | Actual child process identities and readiness checks |
-| MP-02 | API persists an authorized operation | API response and durable database record |
-| MP-03 | Worker retrieves exact source revision | Checkout result and immutable commit verification |
+| MP-01 | All three processes start | Actual child process identities and process-specific checks |
+| MP-02 | API persists an authorized build operation | API response and durable operation record |
+| MP-03 | Worker retrieves exact source revision | HTTPS checkout and immutable commit verification |
 | MP-04 | BuildKit produces OCI artifact | Artifact validation and digest |
-| MP-05 | Podman deploys the BuildKit artifact | Runtime inspection and deployment record |
-| MP-06 | Application becomes ready | Actual health-check result |
-| MP-07 | Ingress activates the route | Caddy active-configuration read-back |
-| MP-08 | Preview request reaches application | HTTP request through Caddy and expected response |
-| MP-09 | API restart is recoverable | Successful request after restart |
-| MP-10 | Worker restart is recoverable | Durable operation convergence |
-| MP-11 | Ingress restart is recoverable | Route convergence against actual Caddy state |
-| MP-12 | Caddy outage is recoverable | Verified route activation after restoration |
-| MP-13 | Database outage is handled safely | No false durable success or duplicate operation |
-| MP-14 | SIGTERM is bounded | Process exit and resource release |
-| MP-15 | Cleanup is complete | No test-owned orphan processes or resources |
-| MP-16 | Security boundaries remain intact | Socket, listener, network and privilege inspection |
+| MP-05 | Artifact is retrieved through API | Authenticated artifact response |
+| MP-06 | Worker deploys the BuildKit artifact | Runtime inspection and deployment record |
+| MP-07 | Application becomes ready | Actual health-check result |
+| MP-08 | Ingress discovers and provisions missing route | Discovery evidence and route record created through production function |
+| MP-09 | Ingress activates the route | Caddy active-configuration read-back |
+| MP-10 | Preview request reaches application | HTTP request through Caddy and expected response |
+| MP-11 | API restart is recoverable | Successful request after restart |
+| MP-12 | Worker restart is recoverable | Durable operation convergence |
+| MP-13 | Ingress restart is recoverable | Route convergence against actual Caddy state |
+| MP-14 | Caddy outage is recoverable | Verified route activation after restoration |
+| MP-15 | Database outage is handled safely | No false durable success or duplicate operation |
+| MP-16 | SIGTERM is bounded | Process exit and resource release |
+| MP-17 | Cleanup is complete | No test-owned orphan processes or resources |
+| MP-18 | Security boundaries remain intact | Socket, listener, network and privilege inspection |
 
 The complete integration test is accepted only when all mandatory acceptance criteria pass.
 
-## 15. Implementation Sequence
+## 16. Implementation Sequence
 
 Implementation must proceed through independently reviewable increments.
 
-1. Verify the exact process startup and shutdown interfaces.
-2. Verify the Git HTTPS fixture server implementation and worker-specific certificate trust mechanism.
-3. Implement the isolated HTTPS Git fixture.
-4. Implement the test orchestrator and resource ownership model.
-5. Prove independent API, worker and ingress startup and shutdown.
-6. Prove API-to-worker operation execution.
-7. Prove BuildKit artifact-to-Podman deployment.
-8. Prove ingress activation and a real HTTP request through Caddy.
-9. Add process restart and dependency failure scenarios.
-10. Complete security and cleanup verification.
-11. Record the final acceptance evidence.
+1. Review and approve this contract revision.
+2. Resolve the ingress-owned route-discovery design against the current database and controller locking model.
+3. Define and review the explicit Git CA configuration interface.
+4. Verify the HTTPS Git fixture server and port-443 binding approach.
+5. Implement the isolated HTTPS Git fixture.
+6. Implement the bounded test orchestrator and resource ownership model.
+7. Prove independent API, worker and ingress startup and shutdown.
+8. Prove authenticated API-to-worker build execution.
+9. Prove artifact retrieval and the separate deployment operation.
+10. Implement and verify ingress discovery and route provisioning.
+11. Prove BuildKit artifact-to-Podman deployment.
+12. Prove route activation and a real HTTP request through Caddy.
+13. Add process restart and dependency failure scenarios.
+14. Complete security and cleanup verification.
+15. Record final acceptance evidence.
 
 Each change must be inspected against the current repository before implementation.
 
-Production changes require separate justification and review.
+Production changes require separate justification and review. The harness must not be implemented around a missing production capability.
 
-## 16. Explicit Non-Goals
+## 17. Explicit Non-Goals
 
 This harness does not establish:
 
@@ -582,21 +738,24 @@ This harness does not establish:
 
 A successful GitHub Actions run demonstrates the tested behavior in that controlled runner environment only.
 
-## 17. Open Questions
+## 18. Open Questions
 
-The following must be resolved before implementation:
+The following must be resolved before the corresponding implementation begins:
 
-1. Which HTTPS Git server mechanism can expose `git http-backend` safely on loopback port 443 without introducing unnecessary dependencies?
-2. Can the worker's Git subprocess receive a process-scoped CA trust configuration without modifying global runner trust?
-3. What exact API authentication and request sequence creates the operation and associated deployment using existing production contracts?
-4. Which existing fixture helpers can be reused without bypassing the actual process boundary?
-5. How will the orchestrator distinguish process liveness from readiness for each process?
-6. How will the test identify and remove only resources created by its own Podman and Caddy instances?
-7. Which failure-injection points can be made deterministic without adding test-only production behavior?
+1. Which HTTPS Git server mechanism can expose `git http-backend` safely on loopback port 443 without unnecessary dependencies?
+2. Can the fixture bind port 443 using a narrowly scoped capability without running the test suite with elevated privileges?
+3. What exact validated configuration interface should pass a CA file to the restricted Git subprocess?
+4. Does the proposed ingress discovery query and bounded provisioning cycle preserve fairness and recovery under repeated failures?
+5. Does the existing per-Caddy advisory lock provide the intended serialization when discovery and route creation are added?
+6. What exact API request and response sequence will the harness use for operation creation, artifact retrieval and deployment?
+7. Which existing fixture helpers can be reused without bypassing actual process boundaries?
+8. How will the orchestrator distinguish process liveness from readiness for worker and ingress?
+9. How will the test identify and remove only resources created by its own Podman and Caddy instances?
+10. Which failure-injection points can be made deterministic without adding test-only production behavior?
 
 These questions must be answered through source inspection and focused experiments before the corresponding implementation begins.
 
-## 18. Governing Principle
+## 19. Governing Principle
 
 The harness must test NEXVARIN as an operating system of cooperating processes, not as a collection of isolated Go functions.
 
