@@ -66,6 +66,8 @@ type createDeploymentRouteResult struct {
 	Replayed bool
 }
 
+type deploymentRouteAfterCommitHook func() error
+
 const deploymentRouteRecordColumns = `
 	id::text,
 	project_id::text,
@@ -166,6 +168,20 @@ func createDeploymentRoute(
 	ctx context.Context,
 	pool *pgxpool.Pool,
 	input createDeploymentRouteInput,
+) (createDeploymentRouteResult, error) {
+	return createDeploymentRouteWithAfterCommitHook(
+		ctx,
+		pool,
+		input,
+		nil,
+	)
+}
+
+func createDeploymentRouteWithAfterCommitHook(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	input createDeploymentRouteInput,
+	afterCommit deploymentRouteAfterCommitHook,
 ) (createDeploymentRouteResult, error) {
 	var empty createDeploymentRouteResult
 
@@ -379,6 +395,16 @@ func createDeploymentRoute(
 			errDeploymentRouteOutcomeUnknown,
 			err,
 		)
+	}
+
+	if !replayed && afterCommit != nil {
+		if err := afterCommit(); err != nil {
+			return empty, fmt.Errorf(
+				"%w: %v",
+				errDeploymentRouteOutcomeUnknown,
+				err,
+			)
+		}
 	}
 
 	return createDeploymentRouteResult{
