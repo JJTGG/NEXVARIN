@@ -228,6 +228,11 @@ func runOperationWorkerProcess(pool *pgxpool.Pool) error {
 		return fmt.Errorf("configure worker ID: %w", err)
 	}
 
+	gitCA, err := loadOperationWorkerGitCA(os.Getenv("NEXVARIN_GIT_CA_FILE"))
+	if err != nil {
+		return fmt.Errorf("configure Git CA: %w", err)
+	}
+
 	buildctlPath := strings.TrimSpace(
 		os.Getenv("NEXVARIN_BUILDKIT_PATH"),
 	)
@@ -283,6 +288,7 @@ func runOperationWorkerProcess(pool *pgxpool.Pool) error {
 		BuildkitAddress:   buildkitAddress,
 		ArtifactDirectory: artifactDirectory,
 		BuildTimeout:      operationWorkerBuildTimeout,
+		GitCA:             gitCA,
 	}
 
 	deployExecutor := operationWorkerDeployExecutor{
