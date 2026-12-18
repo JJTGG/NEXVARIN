@@ -158,7 +158,9 @@ The configuration must not:
 - Disable TLS verification.
 - Apply the test CA to unrelated processes.
 
-The exact configuration interface and validation rules must be inspected and approved before implementation.
+The worker-only configuration is `NEXVARIN_GIT_CA_FILE`. Leave it unset to retain Git's normal TLS trust. When set, it must be an absolute path to a readable regular PEM file (not a final-component symlink), at most 1 MiB, without group or other write permission. The operator must protect the file and its parent directories. It must contain only CA certificates; private keys and non-CA certificates are not accepted.
+
+The worker validates and snapshots the certificates at startup. It creates a mode-0600 temporary copy outside the source checkout for each fetch, passes it through command-scoped `http.sslCAInfo` with `http.sslVerify=true`, and removes it after fetch. The copy is not added to Git's persistent configuration or the application build context. Do not set this option for the API or ingress process. A trust change requires restarting the worker. The fixture must still prove real TLS validation and immutable Git retrieval; unit tests alone do not establish that acceptance.
 
 ### 5.4 Repository contents
 
