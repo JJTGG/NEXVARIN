@@ -30,8 +30,9 @@ const (
 )
 
 type caddyAdminIntegration struct {
-	process *caddyAdminIntegrationProcess
-	client  *caddyAdminClient
+	process    *caddyAdminIntegrationProcess
+	client     *caddyAdminClient
+	socketPath string
 }
 
 type caddyAdminIntegrationProcess struct {
@@ -151,8 +152,9 @@ func startCaddyAdminIntegration(
 	t.Cleanup(client.Close)
 
 	integration := &caddyAdminIntegration{
-		process: process,
-		client:  client,
+		process:    process,
+		client:     client,
+		socketPath: socketPath,
 	}
 
 	if err := integration.waitForAdminAPI(); err != nil {
