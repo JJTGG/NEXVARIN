@@ -3,16 +3,128 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
 
-const operationWorkerSourceCheckoutTimeout = 2 * time.Minute
+const (
+	operationWorkerSourceCheckoutTimeout = 2 * time.Minute
+	operationWorkerGitCAFileLimit        = 1 << 20
+)
+
+// operationWorkerGitCA contains only certificates validated at worker startup.
+// The operator must protect the configured path and its parent directories.
+type operationWorkerGitCA []byte
+
+// loadOperationWorkerGitCA is optional. An empty configuration leaves Git's
+// normal TLS trust in place. Never pass the original operator-owned file to
+// Git: snapshot the validated certificates to avoid later file replacement.
+func loadOperationWorkerGitCA(path string) (operationWorkerGitCA, error) {
+	if path == "" {
+		return nil, nil
+	}
+	if !filepath.IsAbs(path) {
+		return nil, errors.New("Git CA file must use an absolute path")
+	}
+
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o022 != 0 {
+		return nil, errors.New("Git CA file must be a readable regular file without group or other write permission")
+	}
+	if info.Size() <= 0 || info.Size() > operationWorkerGitCAFileLimit {
+		return nil, errors.New("Git CA file has an invalid size")
+	}
+
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, errors.New("could not open Git CA file")
+	}
+	defer file.Close()
+
+	openedInfo, err := file.Stat()
+	if err != nil || !os.SameFile(info, openedInfo) ||
+		!openedInfo.Mode().IsRegular() || openedInfo.Mode().Perm()&0o022 != 0 {
+		return nil, errors.New("Git CA file changed during validation")
+	}
+
+	data, err := io.ReadAll(io.LimitReader(file, operationWorkerGitCAFileLimit+1))
+	if err != nil || len(data) == 0 || len(data) > operationWorkerGitCAFileLimit {
+		return nil, errors.New("could not read a bounded Git CA file")
+	}
+
+	var validated operationWorkerGitCA
+	for rest := bytes.TrimSpace(data); len(rest) != 0; {
+		if !bytes.HasPrefix(rest, []byte("-----BEGIN CERTIFICATE-----")) {
+			return nil, errors.New("Git CA file must contain only PEM certificates")
+		}
+		endMarker := []byte("-----END CERTIFICATE-----")
+		end := bytes.Index(rest, endMarker)
+		if end < 0 {
+			return nil, errors.New("Git CA file contains an unterminated PEM certificate")
+		}
+		end += len(endMarker)
+		encoded := rest[:end]
+		if bytes.Count(encoded, []byte("-----BEGIN CERTIFICATE-----")) != 1 {
+			return nil, errors.New("Git CA file contains an invalid PEM certificate")
+		}
+		block, remaining := pem.Decode(encoded)
+		if block == nil || len(bytes.TrimSpace(remaining)) != 0 ||
+			block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
+			return nil, errors.New("Git CA file contains an invalid PEM certificate")
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil || !cert.BasicConstraintsValid || !cert.IsCA ||
+			(cert.KeyUsage != 0 && cert.KeyUsage&x509.KeyUsageCertSign == 0) {
+			return nil, errors.New("Git CA file contains a certificate that is not a CA")
+		}
+		validated = append(validated, pem.EncodeToMemory(block)...)
+		rest = bytes.TrimSpace(rest[end:])
+	}
+	if len(validated) == 0 {
+		return nil, errors.New("Git CA file contains no CA certificates")
+	}
+	return validated, nil
+}
+
+// fetchOperationWorkerSource uses a private, short-lived CA snapshot outside
+// the source tree. A failed fetch never falls back to insecure verification.
+func fetchOperationWorkerSource(
+	ctx context.Context,
+	directory string,
+	revision string,
+	ca operationWorkerGitCA,
+) error {
+	args := []string{"fetch", "--no-tags", "--depth=1", "origin", revision}
+	if len(ca) == 0 {
+		_, err := runOperationWorkerSourceGit(ctx, directory, args...)
+		return err
+	}
+
+	file, err := os.CreateTemp("", "nexvarin-git-ca-*.pem")
+	if err != nil {
+		return errors.New("could not create temporary Git CA file")
+	}
+	defer os.Remove(file.Name())
+
+	if _, err := file.Write(ca); err != nil {
+		_ = file.Close()
+		return errors.New("could not write temporary Git CA file")
+	}
+	if err := file.Close(); err != nil {
+		return errors.New("could not close temporary Git CA file")
+	}
+
+	_, err = runOperationWorkerSourceGitWithCA(ctx, directory, file.Name(), args...)
+	return err
+}
 
 // operationWorkerSourceCheckout represents a temporary, verified checkout.
 // The caller owns the directory and must clean it up when finished.
@@ -56,6 +168,15 @@ func checkoutOperationWorkerSource(
 	ctx context.Context,
 	source operationWorkerSource,
 	revision string,
+) (operationWorkerSourceCheckout, error) {
+	return checkoutOperationWorkerSourceWithCA(ctx, source, revision, nil)
+}
+
+func checkoutOperationWorkerSourceWithCA(
+	ctx context.Context,
+	source operationWorkerSource,
+	revision string,
+	ca operationWorkerGitCA,
 ) (operationWorkerSourceCheckout, error) {
 	if ctx == nil {
 		return operationWorkerSourceCheckout{}, errors.New(
@@ -152,14 +273,11 @@ func checkoutOperationWorkerSource(
 
 	// Fetch only the requested commit and omit tags. No shell is used, and
 	// the revision is validated before being passed to Git.
-	if _, err := runOperationWorkerSourceGit(
+	if err := fetchOperationWorkerSource(
 		checkoutContext,
 		directory,
-		"fetch",
-		"--no-tags",
-		"--depth=1",
-		"origin",
 		revision,
+		ca,
 	); err != nil {
 		return cleanupOnError(fmt.Errorf(
 			"fetch requested source revision: %w",
@@ -217,6 +335,15 @@ func runOperationWorkerSourceGit(
 	directory string,
 	args ...string,
 ) ([]byte, error) {
+	return runOperationWorkerSourceGitWithCA(ctx, directory, "", args...)
+}
+
+func runOperationWorkerSourceGitWithCA(
+	ctx context.Context,
+	directory string,
+	caFile string,
+	args ...string,
+) ([]byte, error) {
 	if ctx == nil {
 		return nil, errors.New("Git command context is required")
 	}
@@ -234,6 +361,15 @@ func runOperationWorkerSourceGit(
 		"core.hooksPath=" + os.DevNull,
 		"-c",
 		"protocol.file.allow=never",
+	}
+	if args[0] == "fetch" {
+		commandArgs = append(commandArgs, "-c", "http.sslVerify=true")
+	}
+	if caFile != "" {
+		if args[0] != "fetch" || !filepath.IsAbs(caFile) {
+			return nil, errors.New("Git CA can only be configured for an HTTPS fetch")
+		}
+		commandArgs = append(commandArgs, "-c", "http.sslCAInfo="+caFile)
 	}
 	commandArgs = append(commandArgs, args...)
 
