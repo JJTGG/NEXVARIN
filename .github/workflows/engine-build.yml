@@ -12,7 +12,7 @@ permissions:
 jobs:
   engine-build:
     name: Real HTTPS Git to rootless BuildKit artifact
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     services:
       postgres:
@@ -49,9 +49,14 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install --yes postgresql-client podman uidmap slirp4netns
+          sudo apt-get install --yes postgresql-client podman uidmap slirp4netns apparmor runc
           test "$(id -u)" != 0
           test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
+          test "$(cat /proc/sys/user/max_user_namespaces)" -gt 0
+          for file in /etc/subuid /etc/subgid; do
+            awk -F: -v user="$(id -un)" '$1 == user && $3 >= 65536 { found = 1 } END { exit !found }' "$file"
+          done
 
       - name: Apply migrations to disposable database
         shell: bash
@@ -172,7 +177,7 @@ jobs:
 
           buildkit_version=v0.35.2
           buildkit_asset="buildkit-${buildkit_version}.linux-amd64.tar.gz"
-          rootlesskit_version=v3.2.0
+          rootlesskit_version=v3.3.0
           rootlesskit_asset=rootlesskit-x86_64.tar.gz
           rootlesskit_base="https://github.com/rootless-containers/rootlesskit/releases/download/$rootlesskit_version"
 
@@ -181,32 +186,13 @@ jobs:
               --silent --show-error "$1" --output "$2"
           }
 
-          # Require the official GitHub release asset's SHA-256 digest.
-          download "https://api.github.com/repos/moby/buildkit/releases/tags/$buildkit_version" buildkit-release.json
-          buildkit_digest="$(jq -er --arg tag "$buildkit_version" --arg asset "$buildkit_asset" '
-            select(.tag_name == $tag and (.draft | not) and (.prerelease | not))
-            | [.assets[] | select(.name == $asset)]
-            | if length == 1 then .[0].digest else error("non-unique BuildKit asset") end
-            | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))
-            | sub("^sha256:"; "")
-          ' buildkit-release.json)"
+          # SHA-256 values from the official release asset metadata.
+          buildkit_digest=4c4f173e211d644cc02b04f6af5701d570888edcc28509e2b2835fa1cff49b67
+          rootlesskit_digest=0e757c8f80510d764df8c9a5f169805580b48d02329f0a200900e261ecec27ed
           download "https://github.com/moby/buildkit/releases/download/$buildkit_version/$buildkit_asset" "$buildkit_asset"
           printf '%s  %s\n' "$buildkit_digest" "$buildkit_asset" | sha256sum --check --strict -
-
-          # Verify the pinned digest of RootlessKit's release checksum manifest.
-          download "$rootlesskit_base/SHA256SUMS" SHA256SUMS
-          printf '%s  %s\n' ca5a2b31a58b6e6ed476cb43a725cef9d380087293683c6f085c006fffdf3808 SHA256SUMS | sha256sum --check --strict -
-          rootlesskit_checksum="$(awk -v target="$rootlesskit_asset" '
-            length($1) == 64 && $1 ~ /^[[:xdigit:]]+$/ {
-              filename = $NF
-              sub(/^\*/, "", filename)
-              sub(/^.*\//, "", filename)
-              if (filename == target) { print $1 "  " target; matches++ }
-            }
-            END { if (matches != 1) exit 1 }
-          ' SHA256SUMS)"
           download "$rootlesskit_base/$rootlesskit_asset" "$rootlesskit_asset"
-          printf '%s\n' "$rootlesskit_checksum" | sha256sum --check --strict -
+          printf '%s  %s\n' "$rootlesskit_digest" "$rootlesskit_asset" | sha256sum --check --strict -
 
           mkdir buildkit rootlesskit
           tar -xzf "$buildkit_asset" -C buildkit
@@ -218,12 +204,36 @@ jobs:
           test -x "$rootlesskit_bin/rootlesskit"
           "$buildkit_bin/buildkitd" --version | grep -F "$buildkit_version"
           "$buildkit_bin/buildctl" --version | grep -F "$buildkit_version"
-          "$rootlesskit_bin/rootlesskit" --version | grep -E '(^|[[:space:]])v?3\.2\.0([[:space:]]|$)'
+          "$rootlesskit_bin/rootlesskit" --version | grep -E '(^|[[:space:]])v?3\.3\.0([[:space:]]|$)'
 
           printf '%s\n' "$buildkit_bin" "$rootlesskit_bin" >> "$GITHUB_PATH"
-          printf 'NEXVARIN_TEST_ROOTLESSKIT=%s\n' "$rootlesskit_bin/rootlesskit" >> "$GITHUB_ENV"
           printf 'NEXVARIN_TEST_BUILDKITD=%s\n' "$buildkit_bin/buildkitd" >> "$GITHUB_ENV"
           printf 'NEXVARIN_TEST_BUILDCTL=%s\n' "$buildkit_bin/buildctl" >> "$GITHUB_ENV"
+
+      - name: Apply test-only RootlessKit AppArmor exception
+        shell: bash
+        run: |
+          set -euo pipefail
+          work_dir="$RUNNER_TEMP/nexvarin-build-dependencies"
+          install_dir=/usr/local/libexec/nexvarin-ci-engine
+          profile_path=/etc/apparmor.d/nexvarin-ci-engine-rootlesskit
+          sudo test ! -e "$install_dir"
+          sudo test ! -e "$profile_path"
+          touch "$work_dir/apparmor-owned"
+          sudo install -d -m 0755 "$install_dir"
+          sudo install -m 0755 "$work_dir/rootlesskit/rootlesskit" "$install_dir/rootlesskit"
+          sudo tee "$profile_path" >/dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          /usr/local/libexec/nexvarin-ci-engine/rootlesskit flags=(unconfined) {
+            userns,
+          }
+          EOF
+          sudo apparmor_parser --replace "$profile_path"
+          sudo grep -Fq "$install_dir/rootlesskit" /sys/kernel/security/apparmor/profiles
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
+          printf 'NEXVARIN_TEST_ROOTLESSKIT=%s\n' "$install_dir/rootlesskit" >> "$GITHUB_ENV"
 
       - name: Exercise real authenticated engine build
         shell: bash
@@ -267,4 +277,15 @@ jobs:
             sudo sed -i '/^127[.]0[.]0[.]1 nexvarin-fixture[.]test # nexvarin-ci-engine-build$/d' /etc/hosts
           fi
           rm -f -- "$work_dir/engine.test" "$work_dir/nexvarin" "$work_dir/host-mapping-owned"
-          rm -rf -- "$RUNNER_TEMP/nexvarin-build-dependencies" "$work_dir"
+          cleanup_status=0
+          dependencies="$RUNNER_TEMP/nexvarin-build-dependencies"
+          if [ -f "$dependencies/apparmor-owned" ]; then
+            profile_path=/etc/apparmor.d/nexvarin-ci-engine-rootlesskit
+            if sudo grep -Fq '/usr/local/libexec/nexvarin-ci-engine/rootlesskit' /sys/kernel/security/apparmor/profiles; then
+              sudo apparmor_parser --remove "$profile_path" || cleanup_status=1
+            fi
+            sudo rm -f -- "$profile_path" /usr/local/libexec/nexvarin-ci-engine/rootlesskit || cleanup_status=1
+            sudo rmdir /usr/local/libexec/nexvarin-ci-engine || cleanup_status=1
+          fi
+          rm -rf -- "$dependencies" "$work_dir" "$RUNNER_TEMP/caddy-2.11.9" || cleanup_status=1
+          exit "$cleanup_status"
