@@ -1,0 +1,270 @@
+name: NEXVARIN engine build acceptance
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  engine-build:
+    name: Real HTTPS Git to rootless BuildKit artifact
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: nexvarin_test
+          POSTGRES_USER: nexvarin_test
+          POSTGRES_PASSWORD: nexvarin_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nexvarin_test -d nexvarin_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://nexvarin_test:nexvarin_test@127.0.0.1:5432/nexvarin_test?sslmode=disable
+      NEXVARIN_PODMAN_PATH: /usr/bin/podman
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Install Linux test prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes postgresql-client podman uidmap slirp4netns
+          test "$(id -u)" != 0
+          test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
+
+      - name: Apply migrations to disposable database
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          migrations=(db/migrations/*.sql)
+          test "${#migrations[@]}" -gt 0
+          for migration in "${migrations[@]}"; do
+            psql "$TEST_DATABASE_URL" --no-psqlrc --set=ON_ERROR_STOP=1 \
+              --single-transaction --file="$migration"
+          done
+          psql "$TEST_DATABASE_URL" --no-psqlrc --set=ON_ERROR_STOP=1 \
+            -c 'SELECT id FROM public.deployment_routes LIMIT 0'
+
+      - name: Resolve Go dependencies
+        run: go mod tidy
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3.10.1
+
+      - name: Download and verify pinned Caddy
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          version="2.11.9"
+          asset="caddy_${version}_linux_amd64.tar.gz"
+          base_url="https://github.com/caddyserver/caddy/releases/download/v${version}"
+          work_dir="${RUNNER_TEMP}/caddy-${version}"
+
+          mkdir -p "$work_dir"
+          cd "$work_dir"
+
+          curl --fail --location --retry 3 --retry-all-errors \
+            --silent --show-error \
+            "${base_url}/caddy_${version}_checksums.txt" \
+            --output checksums.txt
+
+          curl --fail --location --retry 3 --retry-all-errors \
+            --silent --show-error \
+            "${base_url}/caddy_${version}_checksums.txt.pem" \
+            --output checksums.txt.pem
+
+          curl --fail --location --retry 3 --retry-all-errors \
+            --silent --show-error \
+            "${base_url}/caddy_${version}_checksums.txt.sig" \
+            --output checksums.txt.sig
+
+          COSIGN_EXPERIMENTAL=1 cosign verify-blob \
+            --certificate checksums.txt.pem \
+            --signature checksums.txt.sig \
+            --certificate-identity "https://github.com/caddyserver/caddy/.github/workflows/release.yml@refs/tags/v${version}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            checksums.txt
+
+          checksum_line="$(awk -v target="$asset" '
+            {
+              hash = $1
+
+              if (length(hash) != 128 || hash !~ /^[[:xdigit:]]+$/) {
+                next
+              }
+
+              filename = $NF
+              sub(/^\*/, "", filename)
+              sub(/^.*\//, "", filename)
+
+              if (filename == target) {
+                print hash "  " target
+                matches++
+              }
+            }
+            END {
+              if (matches != 1) {
+                exit 1
+              }
+            }
+          ' checksums.txt)"
+
+          if [ -z "$checksum_line" ]; then
+            echo "The signed manifest has no unique SHA-512 entry for ${asset}."
+            exit 1
+          fi
+
+          curl --fail --location --retry 3 --retry-all-errors \
+            --silent --show-error \
+            "${base_url}/${asset}" \
+            --output "$asset"
+
+          printf '%s\n' "$checksum_line" | sha512sum --check --strict -
+
+          tar -xzf "$asset" -C "$work_dir"
+
+          test -x "$work_dir/caddy"
+
+          version_output="$("$work_dir/caddy" version)"
+          printf 'Verified Caddy binary: %s\n' "$version_output"
+
+          case "$version_output" in
+            "v${version}"*) ;;
+            *)
+              echo "The downloaded Caddy binary has an unexpected version."
+              exit 1
+              ;;
+          esac
+
+          echo "CADDY_TEST_BINARY=$work_dir/caddy" >> "$GITHUB_ENV"
+
+      - name: Download and verify pinned rootless build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work_dir="$RUNNER_TEMP/nexvarin-build-dependencies"
+          mkdir "$work_dir"
+          cd "$work_dir"
+
+          buildkit_version=v0.35.2
+          buildkit_asset="buildkit-${buildkit_version}.linux-amd64.tar.gz"
+          rootlesskit_version=v3.2.0
+          rootlesskit_asset=rootlesskit-x86_64.tar.gz
+          rootlesskit_base="https://github.com/rootless-containers/rootlesskit/releases/download/$rootlesskit_version"
+
+          download() {
+            curl --fail --location --retry 3 --retry-all-errors \
+              --silent --show-error "$1" --output "$2"
+          }
+
+          # Require the official GitHub release asset's SHA-256 digest.
+          download "https://api.github.com/repos/moby/buildkit/releases/tags/$buildkit_version" buildkit-release.json
+          buildkit_digest="$(jq -er --arg tag "$buildkit_version" --arg asset "$buildkit_asset" '
+            select(.tag_name == $tag and (.draft | not) and (.prerelease | not))
+            | [.assets[] | select(.name == $asset)]
+            | if length == 1 then .[0].digest else error("non-unique BuildKit asset") end
+            | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))
+            | sub("^sha256:"; "")
+          ' buildkit-release.json)"
+          download "https://github.com/moby/buildkit/releases/download/$buildkit_version/$buildkit_asset" "$buildkit_asset"
+          printf '%s  %s\n' "$buildkit_digest" "$buildkit_asset" | sha256sum --check --strict -
+
+          # Verify the pinned digest of RootlessKit's release checksum manifest.
+          download "$rootlesskit_base/SHA256SUMS" SHA256SUMS
+          printf '%s  %s\n' ca5a2b31a58b6e6ed476cb43a725cef9d380087293683c6f085c006fffdf3808 SHA256SUMS | sha256sum --check --strict -
+          rootlesskit_checksum="$(awk -v target="$rootlesskit_asset" '
+            length($1) == 64 && $1 ~ /^[[:xdigit:]]+$/ {
+              filename = $NF
+              sub(/^\*/, "", filename)
+              sub(/^.*\//, "", filename)
+              if (filename == target) { print $1 "  " target; matches++ }
+            }
+            END { if (matches != 1) exit 1 }
+          ' SHA256SUMS)"
+          download "$rootlesskit_base/$rootlesskit_asset" "$rootlesskit_asset"
+          printf '%s\n' "$rootlesskit_checksum" | sha256sum --check --strict -
+
+          mkdir buildkit rootlesskit
+          tar -xzf "$buildkit_asset" -C buildkit
+          tar -xzf "$rootlesskit_asset" -C rootlesskit
+          buildkit_bin="$work_dir/buildkit/bin"
+          rootlesskit_bin="$work_dir/rootlesskit"
+          test -x "$buildkit_bin/buildkitd"
+          test -x "$buildkit_bin/buildctl"
+          test -x "$rootlesskit_bin/rootlesskit"
+          "$buildkit_bin/buildkitd" --version | grep -F "$buildkit_version"
+          "$buildkit_bin/buildctl" --version | grep -F "$buildkit_version"
+          "$rootlesskit_bin/rootlesskit" --version | grep -E '(^|[[:space:]])v?3\.2\.0([[:space:]]|$)'
+
+          printf '%s\n' "$buildkit_bin" "$rootlesskit_bin" >> "$GITHUB_PATH"
+          printf 'NEXVARIN_TEST_ROOTLESSKIT=%s\n' "$rootlesskit_bin/rootlesskit" >> "$GITHUB_ENV"
+          printf 'NEXVARIN_TEST_BUILDKITD=%s\n' "$buildkit_bin/buildkitd" >> "$GITHUB_ENV"
+          printf 'NEXVARIN_TEST_BUILDCTL=%s\n' "$buildkit_bin/buildctl" >> "$GITHUB_ENV"
+
+      - name: Exercise real authenticated engine build
+        shell: bash
+        env:
+          NEXVARIN_ENGINE_BUILD_INTEGRATION: "1"
+          NEXVARIN_HTTPS_GIT_INTEGRATION: "1"
+        run: |
+          set -euo pipefail
+          umask 077
+          host=nexvarin-fixture.test
+          work_dir="$RUNNER_TEMP/nexvarin-engine-build"
+          mkdir "$work_dir"
+          binary="$work_dir/engine.test"
+          engine="$work_dir/nexvarin"
+
+          if getent ahosts "$host" >/dev/null; then
+            echo "Fixture hostname already resolves; refusing to replace it."
+            exit 1
+          fi
+
+          go build -o "$engine" .
+          go test -c -o "$binary" .
+          touch "$work_dir/host-mapping-owned"
+          printf '127.0.0.1 %s # nexvarin-ci-engine-build\n' "$host" | sudo tee -a /etc/hosts >/dev/null
+          sudo setcap cap_net_bind_service=ep "$binary"
+
+          NEXVARIN_ENGINE_TEST_BINARY="$engine" "$binary" \
+            -test.run '^TestEngineMultiProcessBuildIntegration$' -test.v -test.timeout=18m \
+            | tee "$work_dir/test-result.log"
+          grep -E '^--- PASS: TestEngineMultiProcessBuildIntegration \(' "$work_dir/test-result.log"
+          echo "Validated HTTPS Git to verified OCI archive through the compiled engine."
+          echo "Deployment and preview routing are not covered by this build-only gate."
+
+      - name: Remove temporary fixture configuration and executable capability
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          work_dir="$RUNNER_TEMP/nexvarin-engine-build"
+          if [ -f "$work_dir/host-mapping-owned" ]; then
+            sudo sed -i '/^127[.]0[.]0[.]1 nexvarin-fixture[.]test # nexvarin-ci-engine-build$/d' /etc/hosts
+          fi
+          rm -f -- "$work_dir/engine.test" "$work_dir/nexvarin" "$work_dir/host-mapping-owned"
+          rm -rf -- "$RUNNER_TEMP/nexvarin-build-dependencies" "$work_dir"
