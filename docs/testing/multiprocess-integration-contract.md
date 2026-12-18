@@ -445,6 +445,14 @@ Their readiness must be established through actual behavior and the end-to-end a
 
 Readiness checks must use observable behavior rather than fixed sleeps. Timeouts must produce bounded diagnostics.
 
+### Executable integration gates
+
+The initial orchestrator implementation in `engine_multiprocess_integration_test.go` supervises separately compiled engine processes, uses bounded process diagnostics and verifies graceful termination. It rejects a disposable test database containing preexisting operations, deployments or routes, supplies separate process environments, and uses the existing pinned Caddy fixture. The normal CI process-supervision gate starts API and ingress, proves real HTTP liveness/database readiness, exercises unauthorized and authenticated API requests, and stops the processes using SIGTERM. Ingress liveness alone is not route readiness.
+
+The separate, opt-in `TestEngineMultiProcessBuildIntegration` adds the real controlled HTTPS fixture, launches isolated rootless BuildKit via RootlessKit, waits for an actual BuildKit worker, starts API/worker/ingress, and submits an authenticated immutable build through HTTP. It verifies idempotency, operation completion, artifact discovery through HTTP and the SHA-256 digest of the stored OCI archive. It seeds only the project and repository; no operation or artifact is directly manufactured.
+
+The build gate requires `NEXVARIN_ENGINE_BUILD_INTEGRATION=1`, the controlled HTTPS fixture environment, the compiled engine path in `NEXVARIN_ENGINE_TEST_BINARY`, `TEST_DATABASE_URL`, `CADDY_TEST_BINARY`, and absolute executable paths in `NEXVARIN_TEST_ROOTLESSKIT`, `NEXVARIN_TEST_BUILDKITD`, `NEXVARIN_TEST_BUILDCTL` and `NEXVARIN_PODMAN_PATH`. The runner must provide the required rootless user namespaces and slirp4netns. BuildKit is launched without the no-process-sandbox option. Binary provisioning and live rootless BuildKit validation remain outstanding before enabling this gate in CI. Deployment, preview activation, live proxy verification and failure recovery remain separate acceptance work.
+
 ## 9. End-to-End Acceptance
 
 ### 9.1 API acceptance
