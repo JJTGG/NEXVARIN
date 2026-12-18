@@ -190,7 +190,9 @@ It must:
 - Use the temporary test certificate.
 - Produce bounded diagnostic logs.
 
-The specific server and CGI implementation remain open until its operational and security requirements are verified.
+The initial fixture implementation uses a test-owned Go TLS HTTP server and Git's standard `http-backend` CGI handler. The server binds to IPv4 loopback on port 443 and permits only the fixed repository's read-only smart HTTP advertisement and upload-pack requests. It denies repository browsing, alternate repositories and receive-pack. The fixture produces a static Go application and scratch-based Dockerfile without fetching an application base image.
+
+The dedicated CI test compiles the test executable, verifies the reserved hostname is not already configured, temporarily maps it to 127.0.0.1, and grants only that test executable `CAP_NET_BIND_SERVICE`. It runs as the normal CI user and cleans up the mapping and binary. The regular test suite does not start the fixture unless `NEXVARIN_HTTPS_GIT_INTEGRATION=1` is explicitly set. The integration test verifies TLS rejection without the fixture CA and real immutable checkout with it. Full API/worker/BuildKit/Podman/ingress acceptance remains separate.
 
 Binding to port 443 must be tested with the narrowest required capability. Do not run the complete test suite as root merely to make the fixture work.
 
