@@ -110,6 +110,45 @@ func TestEngineFailureKindRedactsErrorDetail(t *testing.T) {
 	}
 }
 
+// Only fixed fields are read back from the structured Podman failure log.
+// Never print the raw engine tail or subprocess stderr.
+func (output *engineProcessOutput) podmanFailureDiagnostic() string {
+	output.mu.Lock()
+	defer output.mu.Unlock()
+	diagnostic := "no classified Podman command failure"
+	for _, line := range bytes.Split(output.tail, []byte{'\n'}) {
+		var entry struct {
+			Message string `json:"msg"`
+			Command string `json:"command"`
+			Result  string `json:"result"`
+		}
+		if json.Unmarshal(line, &entry) != nil || entry.Message != "Podman command did not complete successfully" {
+			continue
+		}
+		switch entry.Command {
+		case "info", "container_exists", "container_inspect", "load", "run", "start", "port", "other":
+		default:
+			continue
+		}
+		switch entry.Result {
+		case "deadline_exceeded", "cancelled", "output_wait_expired", "nonzero_exit", "execution_error":
+		default:
+			continue
+		}
+		diagnostic = entry.Command + ": " + entry.Result
+	}
+	return diagnostic
+}
+
+func TestEnginePodmanFailureDiagnosticRedactsDetail(t *testing.T) {
+	var output engineProcessOutput
+	_, _ = output.Write([]byte(`{"msg":"Podman command did not complete successfully","command":"run","result":"deadline_exceeded","detail":"secret"}` + "\n"))
+	_, _ = output.Write([]byte(`{"msg":"Podman command did not complete successfully","command":"secret","result":"nonzero_exit"}`))
+	if got := output.podmanFailureDiagnostic(); got != "run: deadline_exceeded" {
+		t.Fatal("Podman diagnostic must contain only fixed classifications")
+	}
+}
+
 // startupDiagnostic is restricted to infrastructure processes started before
 // secrets or application inputs are supplied. Never call it for engine
 // API, worker or ingress process output.
@@ -842,10 +881,18 @@ func engineTestPodmanCommand(ctx context.Context, podman string, env []string, a
 
 func isolatedEnginePodmanEnvironment(t *testing.T, podman string) []string {
 	t.Helper()
-	root := filepath.Join(t.TempDir(), "podman")
-	if err := os.Mkdir(root, 0o700); err != nil {
+	// Podman/conmon create Unix-domain sockets below this directory.
+	// Go's test-name-derived temporary directory can consume most of Linux's
+	// sockaddr_un path budget, so use a short random root instead.
+	root, err := os.MkdirTemp("", "nxp-")
+	if err != nil {
 		t.Fatal("could not create private Podman root")
 	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(root); err != nil {
+			t.Error("could not remove isolated Podman root")
+		}
+	})
 	for _, name := range []string{"home", "data", "config", "runtime", "graph", "run"} {
 		if err := os.Mkdir(filepath.Join(root, name), 0o700); err != nil {
 			t.Fatal(err)
@@ -1074,11 +1121,11 @@ func verifyEngineArtifactDeployment(t *testing.T, fixture *operationStoreTestFix
 		}
 		switch string(observed.Status) {
 		case "failed", "needs_reconciliation", "cancelled":
-			t.Fatalf("deployment reached unsuccessful state %q (attempt %d, failure %s)", observed.Status, observed.AttemptCount, failureKind)
+			t.Fatalf("deployment reached unsuccessful state %q (attempt %d, failure %s; Podman diagnostic: %s)", observed.Status, observed.AttemptCount, failureKind, engine.worker.output.podmanFailureDiagnostic())
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatalf("deployment did not complete; last observed state %q (attempt %d, failure %s)", observed.Status, observed.AttemptCount, failureKind)
+			t.Fatalf("deployment did not complete; last observed state %q (attempt %d, failure %s; Podman diagnostic: %s)", observed.Status, observed.AttemptCount, failureKind, engine.worker.output.podmanFailureDiagnostic())
 		case <-ticker.C:
 		}
 	}

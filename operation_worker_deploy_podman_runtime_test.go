@@ -699,3 +699,68 @@ func TestValidOperationWorkerDeployPodmanDigest(
 		}
 	}
 }
+
+func TestOperationWorkerPodmanCommandKind(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{nil, "other"},
+		{[]string{"run", "secret"}, "run"},
+		{[]string{"container", "exists", "secret"}, "container_exists"},
+		{[]string{"container", "inspect", "secret"}, "container_inspect"},
+		{[]string{"container", "secret"}, "other"},
+		{[]string{"secret"}, "other"},
+	} {
+		if got := operationWorkerPodmanCommandKind(tc.args); got != tc.want {
+			t.Fatal("Podman command classification must not expose arguments")
+		}
+	}
+}
+
+func TestOperationWorkerPodmanRetainedOutputIsUncertain(t *testing.T) {
+	root := t.TempDir()
+	podman := filepath.Join(root, "fake-podman")
+	done := filepath.Join(root, "child-done")
+	release := filepath.Join(root, "child-release")
+	// Model a detached process inheriting stdout after the CLI exits.
+	// The fixture child is short-lived and signals its own exit so the
+	// test does not leave it running after cleanup.
+	t.Setenv("FAKE_PODMAN_CHILD_DONE", done)
+	t.Setenv("FAKE_PODMAN_CHILD_RELEASE", release)
+	script := `#!/bin/sh
+(
+    count=0
+    while [ ! -e "$FAKE_PODMAN_CHILD_RELEASE" ] && [ "$count" -lt 200 ]; do
+        sleep 0.1
+        count=$((count+1))
+    done
+    : > "$FAKE_PODMAN_CHILD_DONE"
+) &
+exit 0
+`
+	if err := os.WriteFile(podman, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.WriteFile(release, nil, 0o600); err != nil {
+			t.Error("could not release fixture child")
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(done); err == nil {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Error("fixture child did not exit")
+	})
+	runtime := operationWorkerDeployPodmanRuntime{
+		PodmanPath:     podman,
+		CommandTimeout: 15 * time.Second,
+	}
+	_, _, err := runtime.runPodman(context.Background(), "run")
+	if !errors.Is(err, errOperationWorkerDeployPodmanCommandInterrupted) {
+		t.Fatal("unclosed subprocess output must be treated as an uncertain command outcome")
+	}
+}

@@ -289,7 +289,23 @@ jobs:
             | tee "$work_dir/test-result.log"
           grep -E '^--- PASS: TestEngineMultiProcessBuildIntegration \(' "$work_dir/test-result.log"
           echo "Validated HTTPS Git to verified OCI archive through the compiled engine."
-          echo "Build-only acceptance passed; testing deployment separately next."
+          echo "Build-only acceptance passed; testing independent API restart next."
+
+      - name: Exercise API process restart and durable state recovery
+        shell: bash
+        env:
+          NEXVARIN_ENGINE_API_RECOVERY_INTEGRATION: "1"
+          NEXVARIN_HTTPS_GIT_INTEGRATION: "1"
+        run: |
+          set -euo pipefail
+          umask 077
+          work_dir="$RUNNER_TEMP/nexvarin-engine-build"
+          NEXVARIN_ENGINE_TEST_BINARY="$work_dir/nexvarin" "$work_dir/engine.test" \
+            -test.run '^TestEngineMultiProcessAPIRecoveryIntegration$' -test.v -test.timeout=18m \
+            | tee "$work_dir/api-recovery-result.log"
+          grep -E '^--- PASS: TestEngineMultiProcessAPIRecoveryIntegration \(' "$work_dir/api-recovery-result.log"
+          echo "Validated API restart with preserved operation and artifact identity."
+          echo "Interrupted worker/ingress execution and dependency failure recovery remain outstanding."
 
       - name: Exercise real API-driven OCI deployment
         shell: bash
@@ -321,23 +337,7 @@ jobs:
             | tee "$work_dir/preview-result.log"
           grep -E '^--- PASS: TestEngineMultiProcessPreviewIntegration \(' "$work_dir/preview-result.log"
           echo "Validated live Caddy preview routing to the deployed source fixture."
-          echo "Restart and failure recovery are not covered by these gates."
-
-      - name: Exercise API process restart and durable state recovery
-        shell: bash
-        env:
-          NEXVARIN_ENGINE_API_RECOVERY_INTEGRATION: "1"
-          NEXVARIN_HTTPS_GIT_INTEGRATION: "1"
-        run: |
-          set -euo pipefail
-          umask 077
-          work_dir="$RUNNER_TEMP/nexvarin-engine-build"
-          NEXVARIN_ENGINE_TEST_BINARY="$work_dir/nexvarin" "$work_dir/engine.test" \
-            -test.run '^TestEngineMultiProcessAPIRecoveryIntegration$' -test.v -test.timeout=18m \
-            | tee "$work_dir/api-recovery-result.log"
-          grep -E '^--- PASS: TestEngineMultiProcessAPIRecoveryIntegration \(' "$work_dir/api-recovery-result.log"
-          echo "Validated API restart with preserved operation and artifact identity."
-          echo "Interrupted worker/ingress execution and dependency failure recovery remain outstanding."
+          echo "Worker/ingress interruption and dependency failure recovery are not covered by these gates."
 
       - name: Remove temporary fixture configuration and executable capability
         if: always()
