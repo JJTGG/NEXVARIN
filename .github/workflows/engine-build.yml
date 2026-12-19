@@ -11,9 +11,9 @@ permissions:
 
 jobs:
   engine-build:
-    name: Real HTTPS Git to rootless BuildKit artifact
+    name: Real HTTPS Git, BuildKit and rootless Podman deployment
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 50
     services:
       postgres:
         image: postgres:17-alpine
@@ -289,7 +289,44 @@ jobs:
             | tee "$work_dir/test-result.log"
           grep -E '^--- PASS: TestEngineMultiProcessBuildIntegration \(' "$work_dir/test-result.log"
           echo "Validated HTTPS Git to verified OCI archive through the compiled engine."
-          echo "Deployment and preview routing are not covered by this build-only gate."
+          echo "Build-only acceptance passed; testing deployment separately next."
+
+      - name: Exercise real API-driven OCI deployment
+        shell: bash
+        env:
+          NEXVARIN_ENGINE_DEPLOY_INTEGRATION: "1"
+          NEXVARIN_HTTPS_GIT_INTEGRATION: "1"
+        run: |
+          set -euo pipefail
+          work_dir="$RUNNER_TEMP/nexvarin-engine-build"
+          NEXVARIN_ENGINE_TEST_BINARY="$work_dir/nexvarin" "$work_dir/engine.test" \
+            -test.run '^TestEngineMultiProcessDeploymentIntegration
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          work_dir="$RUNNER_TEMP/nexvarin-engine-build"
+          if [ -f "$work_dir/host-mapping-owned" ]; then
+            sudo sed -i '/^127[.]0[.]0[.]1 nexvarin-fixture[.]test # nexvarin-ci-engine-build$/d' /etc/hosts
+          fi
+          rm -f -- "$work_dir/engine.test" "$work_dir/nexvarin" "$work_dir/host-mapping-owned"
+          cleanup_status=0
+          dependencies="$RUNNER_TEMP/nexvarin-build-dependencies"
+          if [ -f "$dependencies/apparmor-owned" ]; then
+            profile_path=/etc/apparmor.d/nexvarin-ci-engine-rootlesskit
+            if sudo grep -Fq '/usr/local/libexec/nexvarin-ci-engine/rootlesskit' /sys/kernel/security/apparmor/profiles; then
+              sudo apparmor_parser --remove "$profile_path" || cleanup_status=1
+            fi
+            sudo rm -f -- "$profile_path" /usr/local/libexec/nexvarin-ci-engine/rootlesskit || cleanup_status=1
+            sudo rmdir /usr/local/libexec/nexvarin-ci-engine || cleanup_status=1
+          fi
+          rm -rf -- "$dependencies" "$work_dir" "$RUNNER_TEMP/caddy-2.11.9" || cleanup_status=1
+          exit "$cleanup_status"
+ -test.v -test.timeout=22m \
+            | tee "$work_dir/deploy-result.log"
+          grep -E '^--- PASS: TestEngineMultiProcessDeploymentIntegration \(' "$work_dir/deploy-result.log"
+          echo "Validated the actual BuildKit artifact in a rootless deployment with fixture HTTP response."
+          echo "Live Caddy preview routing and failure recovery are not covered by this gate."
 
       - name: Remove temporary fixture configuration and executable capability
         if: always()
