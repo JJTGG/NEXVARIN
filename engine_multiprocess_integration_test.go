@@ -63,6 +63,53 @@ func (output *engineProcessOutput) sawMessage(expected string) bool {
 	return false
 }
 
+// engineFailureKind emits only fixed classifications, never raw error
+// strings, paths, credentials or persisted application input.
+func (output *engineProcessOutput) engineFailureKind() string {
+	output.mu.Lock()
+	defer output.mu.Unlock()
+	for _, line := range bytes.Split(output.tail, []byte{'\n'}) {
+		var entry struct {
+			Message string `json:"msg"`
+			Error   string `json:"error"`
+		}
+		if json.Unmarshal(line, &entry) != nil || entry.Message != "NEXVARIN process stopped with an error" {
+			continue
+		}
+		for _, prefix := range []string{
+			"configure worker ID:",
+			"configure Git CA:",
+			"configure BuildKit address:",
+			"configure artifact storage:",
+			"BuildKit client executable was not found;",
+			"Podman executable was not found;",
+			"could not resolve the absolute Podman executable path",
+			"could not parse DATABASE_URL;",
+			"could not configure the database connection pool",
+			"run operation worker:",
+		} {
+			if strings.HasPrefix(entry.Error, prefix) {
+				return prefix
+			}
+		}
+		return "unclassified engine error"
+	}
+	return "no structured engine error"
+}
+
+func TestEngineFailureKindRedactsErrorDetail(t *testing.T) {
+	var output engineProcessOutput
+	_, _ = output.Write([]byte(`{"msg":"NEXVARIN process stopped with an error","error":"configure artifact storage: secret-detail"}`))
+	if got := output.engineFailureKind(); got != "configure artifact storage:" {
+		t.Fatal("engine failure classification must not reveal error details")
+	}
+	var unknown engineProcessOutput
+	_, _ = unknown.Write([]byte(`{"msg":"NEXVARIN process stopped with an error","error":"secret-detail"}`))
+	if got := unknown.engineFailureKind(); got != "unclassified engine error" {
+		t.Fatal("unrecognized engine error must not be disclosed")
+	}
+}
+
 // startupDiagnostic is restricted to infrastructure processes started before
 // secrets or application inputs are supplied. Never call it for engine
 // API, worker or ingress process output.
@@ -162,7 +209,7 @@ func (process *engineTestProcess) assertAlive(t *testing.T) {
 	t.Helper()
 	select {
 	case <-process.done:
-		t.Fatalf("%s exited before shutdown: %v", process.name, process.waitErr)
+		t.Fatalf("%s exited before shutdown: %v; failure kind: %s", process.name, process.waitErr, process.output.engineFailureKind())
 	default:
 	}
 }
@@ -565,7 +612,10 @@ func runEngineMultiProcessBuild(t *testing.T, deploy, preview bool) {
 		t.Fatal("configure fixture repository URL")
 	}
 	podman := requireEngineTestExecutable(t, "NEXVARIN_PODMAN_PATH")
-	artifacts := t.TempDir()
+	artifacts := filepath.Join(t.TempDir(), "artifacts")
+	if err := os.Mkdir(artifacts, 0o700); err != nil {
+		t.Fatal("could not create private artifact directory")
+	}
 	baseEnv := engineTestBaseEnv(t.TempDir())
 	var podmanEnv []string
 	if deploy {
@@ -697,7 +747,10 @@ func engineTestPodmanCommand(ctx context.Context, podman string, env []string, a
 
 func isolatedEnginePodmanEnvironment(t *testing.T, podman string) []string {
 	t.Helper()
-	root := t.TempDir()
+	root := filepath.Join(t.TempDir(), "podman")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal("could not create private Podman root")
+	}
 	for _, name := range []string{"home", "data", "config", "runtime", "graph", "run"} {
 		if err := os.Mkdir(filepath.Join(root, name), 0o700); err != nil {
 			t.Fatal(err)

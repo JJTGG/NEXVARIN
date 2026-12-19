@@ -298,6 +298,7 @@ jobs:
           NEXVARIN_HTTPS_GIT_INTEGRATION: "1"
         run: |
           set -euo pipefail
+          umask 077
           work_dir="$RUNNER_TEMP/nexvarin-engine-build"
           NEXVARIN_ENGINE_TEST_BINARY="$work_dir/nexvarin" "$work_dir/engine.test" \
             -test.run '^TestEngineMultiProcessDeploymentIntegration$' -test.v -test.timeout=22m \
@@ -313,6 +314,7 @@ jobs:
           NEXVARIN_HTTPS_GIT_INTEGRATION: "1"
         run: |
           set -euo pipefail
+          umask 077
           work_dir="$RUNNER_TEMP/nexvarin-engine-build"
           NEXVARIN_ENGINE_TEST_BINARY="$work_dir/nexvarin" "$work_dir/engine.test" \
             -test.run '^TestEngineMultiProcessPreviewIntegration$' -test.v -test.timeout=23m \
