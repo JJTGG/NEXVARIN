@@ -13,7 +13,7 @@ jobs:
   engine-build:
     name: Real HTTPS Git, BuildKit, Podman and Caddy preview
     runs-on: ubuntu-24.04
-    timeout-minutes: 70
+    timeout-minutes: 90
     services:
       postgres:
         image: postgres:17-alpine
@@ -322,6 +322,22 @@ jobs:
           grep -E '^--- PASS: TestEngineMultiProcessPreviewIntegration \(' "$work_dir/preview-result.log"
           echo "Validated live Caddy preview routing to the deployed source fixture."
           echo "Restart and failure recovery are not covered by these gates."
+
+      - name: Exercise API process restart and durable state recovery
+        shell: bash
+        env:
+          NEXVARIN_ENGINE_API_RECOVERY_INTEGRATION: "1"
+          NEXVARIN_HTTPS_GIT_INTEGRATION: "1"
+        run: |
+          set -euo pipefail
+          umask 077
+          work_dir="$RUNNER_TEMP/nexvarin-engine-build"
+          NEXVARIN_ENGINE_TEST_BINARY="$work_dir/nexvarin" "$work_dir/engine.test" \
+            -test.run '^TestEngineMultiProcessAPIRecoveryIntegration$' -test.v -test.timeout=18m \
+            | tee "$work_dir/api-recovery-result.log"
+          grep -E '^--- PASS: TestEngineMultiProcessAPIRecoveryIntegration \(' "$work_dir/api-recovery-result.log"
+          echo "Validated API restart with preserved operation and artifact identity."
+          echo "Interrupted worker/ingress execution and dependency failure recovery remain outstanding."
 
       - name: Remove temporary fixture configuration and executable capability
         if: always()

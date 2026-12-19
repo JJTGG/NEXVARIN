@@ -397,11 +397,12 @@ func configuredEngineTestBinary(t *testing.T) string {
 }
 
 type engineTestOrchestrator struct {
-	api     engineTestHTTPClient
-	control *engineTestProcess
-	ingress *engineTestProcess
-	worker  *engineTestProcess
-	caddy   *caddyAdminIntegration
+	api                engineTestHTTPClient
+	controlEnvironment []string
+	control            *engineTestProcess
+	ingress            *engineTestProcess
+	worker             *engineTestProcess
+	caddy              *caddyAdminIntegration
 }
 
 func startEngineTestOrchestrator(t *testing.T, binary string, fixture *operationStoreTestFixture, workerEnv []string, caddyListenAddress string) engineTestOrchestrator {
@@ -418,14 +419,15 @@ func startEngineTestOrchestrator(t *testing.T, binary string, fixture *operation
 	address := engineTestListenAddress(t)
 	token := engineTestToken(t)
 	databaseURL := os.Getenv("TEST_DATABASE_URL")
-	control := startEngineTestProcess(t, "api", binary, append(
+	controlEnvironment := append(
 		engineTestBaseEnv(t.TempDir()),
 		"NEXVARIN_PROCESS=api",
 		"DATABASE_URL="+databaseURL,
 		"NEXVARIN_LISTEN_ADDR="+address,
 		"NEXVARIN_API_TOKEN="+token,
 		"NEXVARIN_API_SUBJECT="+fixture.requestedBy,
-	))
+	)
+	control := startEngineTestProcess(t, "api", binary, controlEnvironment)
 	api := newEngineTestHTTPClient(t, address, token)
 	control.waitForStartup(t, ctx, "control API listening")
 	api.waitReady(t, ctx, control)
@@ -452,11 +454,12 @@ func startEngineTestOrchestrator(t *testing.T, binary string, fixture *operation
 		worker.assertAlive(t)
 	}
 	return engineTestOrchestrator{
-		api:     api,
-		control: control,
-		ingress: ingress,
-		worker:  worker,
-		caddy:   caddy,
+		api:                api,
+		controlEnvironment: controlEnvironment,
+		control:            control,
+		ingress:            ingress,
+		worker:             worker,
+		caddy:              caddy,
 	}
 }
 
@@ -578,24 +581,31 @@ func TestEngineMultiProcessBuildIntegration(t *testing.T) {
 	if os.Getenv("NEXVARIN_ENGINE_BUILD_INTEGRATION") != "1" {
 		t.Skip("rootless BuildKit multi-process build integration is opt-in")
 	}
-	runEngineMultiProcessBuild(t, false, false)
+	runEngineMultiProcessBuild(t, false, false, false)
 }
 
 func TestEngineMultiProcessDeploymentIntegration(t *testing.T) {
 	if os.Getenv("NEXVARIN_ENGINE_DEPLOY_INTEGRATION") != "1" {
 		t.Skip("real OCI artifact deployment integration is opt-in")
 	}
-	runEngineMultiProcessBuild(t, true, false)
+	runEngineMultiProcessBuild(t, true, false, false)
 }
 
 func TestEngineMultiProcessPreviewIntegration(t *testing.T) {
 	if os.Getenv("NEXVARIN_ENGINE_PREVIEW_INTEGRATION") != "1" {
 		t.Skip("live Caddy preview routing integration is opt-in")
 	}
-	runEngineMultiProcessBuild(t, true, true)
+	runEngineMultiProcessBuild(t, true, true, false)
 }
 
-func runEngineMultiProcessBuild(t *testing.T, deploy, preview bool) {
+func TestEngineMultiProcessAPIRecoveryIntegration(t *testing.T) {
+	if os.Getenv("NEXVARIN_ENGINE_API_RECOVERY_INTEGRATION") != "1" {
+		t.Skip("live API process restart integration is opt-in")
+	}
+	runEngineMultiProcessBuild(t, false, false, true)
+}
+
+func runEngineMultiProcessBuild(t *testing.T, deploy, preview, recoverAPI bool) {
 	t.Helper()
 	if os.Getenv("NEXVARIN_ENGINE_TEST_BINARY") == "" ||
 		os.Getenv("NEXVARIN_HTTPS_GIT_INTEGRATION") != "1" ||
@@ -711,6 +721,9 @@ func runEngineMultiProcessBuild(t *testing.T, deploy, preview bool) {
 		t.Fatal("stored archive bytes do not match the API artifact digest")
 	}
 	t.Log("verified API-created build and stored OCI artifact SHA-256")
+	if recoverAPI {
+		verifyEngineAPIRestart(t, fixture, &engine, buildkit, binary, path, body, operation.ID, artifact)
+	}
 	if deploy {
 		deploymentID, upstream := verifyEngineArtifactDeployment(t, fixture, engine, buildkit, podman, podmanEnv, artifact)
 		if preview {
@@ -721,6 +734,88 @@ func runEngineMultiProcessBuild(t *testing.T, deploy, preview bool) {
 	engine.ingress.stop(t)
 	engine.control.stop(t)
 	buildkit.stop(t)
+}
+
+// Restart the compiled API without touching its database, worker, ingress,
+// BuildKit daemon or stored artifact. This is a graceful API interruption,
+// not a simulation of a worker crash or a production supervisor.
+func verifyEngineAPIRestart(t *testing.T, fixture *operationStoreTestFixture, engine *engineTestOrchestrator, buildkit *engineTestProcess, binary, path string, buildBody []byte, operationID string, artifact artifactListItem) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	original := engine.control
+	original.stop(t)
+	select {
+	case <-original.done:
+		if original.waitErr != nil || !original.output.sawMessage("control API stopped cleanly") {
+			t.Fatal("API did not exit cleanly before restart")
+		}
+	default:
+		t.Fatal("original API process remains active")
+	}
+	assertOtherProcesses := func() {
+		t.Helper()
+		for _, process := range []*engineTestProcess{engine.worker, engine.ingress, buildkit} {
+			process.assertAlive(t)
+		}
+		select {
+		case <-engine.caddy.process.done:
+			t.Fatal("Caddy exited during API interruption")
+		default:
+		}
+	}
+	assertOtherProcesses()
+	if _, _, _, err := engine.api.request(ctx, http.MethodGet, "/health/live", false, "", nil); err == nil {
+		t.Fatal("API remained reachable after its supervised process exited")
+	}
+	var operationCount, artifactCount int
+	if err := fixture.pool.QueryRow(ctx, `
+		SELECT count(*) FROM operations WHERE id=$1::uuid AND project_id=$2::uuid
+		    AND repository_id=$3::uuid AND status='succeeded'
+	`, operationID, fixture.projectID, fixture.repositoryID).Scan(&operationCount); err != nil || operationCount != 1 {
+		t.Fatal("durable successful operation not preserved while API was offline")
+	}
+	if err := fixture.pool.QueryRow(ctx, `
+		SELECT count(*) FROM artifacts WHERE id=$1::uuid AND build_operation_id=$2::uuid
+		    AND project_id=$3::uuid AND repository_id=$4::uuid AND content_digest=$5
+		    AND verification_status='verified'
+	`, artifact.ID, operationID, fixture.projectID, fixture.repositoryID, artifact.ContentDigest).Scan(&artifactCount); err != nil || artifactCount != 1 {
+		t.Fatal("durable verified artifact not preserved while API was offline")
+	}
+	engine.control = startEngineTestProcess(t, "api", binary, engine.controlEnvironment)
+	engine.control.waitForStartup(t, ctx, "control API listening")
+	engine.api.waitReady(t, ctx, engine.control)
+	assertOtherProcesses()
+	status, _, _, err := engine.api.request(ctx, http.MethodGet, "/v1/operations/"+operationID, false, "", nil)
+	if err != nil || status != http.StatusUnauthorized {
+		t.Fatal("restarted API did not preserve authentication")
+	}
+	status, _, response, err := engine.api.request(ctx, http.MethodGet, "/v1/operations/"+operationID, true, "", nil)
+	var operation operationRecord
+	if err != nil || status != http.StatusOK || json.Unmarshal(response, &operation) != nil ||
+		operation.ID != operationID || string(operation.Status) != "succeeded" ||
+		operation.ProjectID != fixture.projectID || operation.RepositoryID != fixture.repositoryID {
+		t.Fatal("restarted API did not return the original successful operation")
+	}
+	status, headers, response, err := engine.api.request(ctx, http.MethodPost, path+"/operations", true, "fixture-build", buildBody)
+	var replay operationRecord
+	if err != nil || status != http.StatusOK || headers.Get("Idempotency-Replayed") != "true" ||
+		json.Unmarshal(response, &replay) != nil || replay.ID != operationID {
+		t.Fatal("restarted API failed to replay the original operation")
+	}
+	status, _, response, err = engine.api.request(ctx, http.MethodGet, path+"/artifacts", true, "", nil)
+	var artifacts artifactListResult
+	if err != nil || status != http.StatusOK || json.Unmarshal(response, &artifacts) != nil ||
+		len(artifacts.Items) != 1 || artifacts.NextCursor != nil ||
+		artifacts.Items[0].ID != artifact.ID || artifacts.Items[0].ContentDigest != artifact.ContentDigest ||
+		artifacts.Items[0].BuildOperationID != operationID {
+		t.Fatal("restarted API did not return the same verified artifact")
+	}
+	if err := fixture.pool.QueryRow(ctx, `SELECT count(*) FROM operations WHERE project_id=$1::uuid AND repository_id=$2::uuid`, fixture.projectID, fixture.repositoryID).Scan(&operationCount); err != nil || operationCount != 1 {
+		t.Fatal("API restart or replay created a duplicate operation")
+	}
+	assertOtherProcesses()
+	t.Log("verified real API process restart, durable build and artifact identity, authentication and idempotent replay")
 }
 
 func engineTestPodmanCommand(ctx context.Context, podman string, env []string, args ...string) (string, int, error) {
@@ -843,6 +938,30 @@ func TestEngineTestPrivateStoragePath(t *testing.T) {
 	}
 }
 
+// Do not print external command output or arbitrary stored error summaries.
+// Report only known, fixed production failure codes for fixture diagnostics.
+func engineTestDeploymentFailureKind(code *string) string {
+	if code == nil {
+		return "none"
+	}
+	switch *code {
+	case "invalid_deploy_context", "deploy_executor_not_configured",
+		"invalid_deploy_task", "deployment_runtime_not_configured",
+		"deployment_artifact_unavailable", "deployment_artifact_integrity_failed",
+		"deployment_artifact_lookup_failed", "deployment_preflight_interrupted",
+		"deployment_artifact_file_unavailable", "deployment_artifact_file_integrity_failed",
+		"deployment_artifact_file_check_failed", "deployment_record_conflict",
+		"deployment_record_unavailable", "deployment_outcome_unknown",
+		"deployment_runtime_failed", "deployment_runtime_reference_unknown",
+		"deployment_result_persistence_unknown", "deployment_upstream_address_invalid",
+		"deployment_readiness_unverified", "lease_renewal_failed",
+		"task_load_failed", "task_integrity_failure":
+		return *code
+	default:
+		return "unclassified"
+	}
+}
+
 func verifyEngineArtifactDeployment(t *testing.T, fixture *operationStoreTestFixture, engine engineTestOrchestrator, buildkit *engineTestProcess, podman string, env []string, artifact artifactListItem) (string, string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
@@ -934,6 +1053,7 @@ func verifyEngineArtifactDeployment(t *testing.T, fixture *operationStoreTestFix
 	}
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
+	lastProgress := ""
 	for {
 		for _, process := range []*engineTestProcess{engine.control, engine.worker, engine.ingress, buildkit} {
 			process.assertAlive(t)
@@ -943,16 +1063,22 @@ func verifyEngineArtifactDeployment(t *testing.T, fixture *operationStoreTestFix
 		if err != nil || status != http.StatusOK || json.Unmarshal(response, &observed) != nil || observed.ID != operation.ID {
 			t.Fatalf("inspect deploy operation: status %d, error %v", status, err)
 		}
+		failureKind := engineTestDeploymentFailureKind(observed.ErrorCode)
+		progress := fmt.Sprintf("state=%s attempt=%d failure=%s", observed.Status, observed.AttemptCount, failureKind)
+		if progress != lastProgress {
+			t.Logf("deployment progress: %s", progress)
+			lastProgress = progress
+		}
 		if string(observed.Status) == "succeeded" {
 			break
 		}
 		switch string(observed.Status) {
 		case "failed", "needs_reconciliation", "cancelled":
-			t.Fatalf("deployment reached unsuccessful state %q (attempt %d)", observed.Status, observed.AttemptCount)
+			t.Fatalf("deployment reached unsuccessful state %q (attempt %d, failure %s)", observed.Status, observed.AttemptCount, failureKind)
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatalf("deployment did not complete; last observed state %q", observed.Status)
+			t.Fatalf("deployment did not complete; last observed state %q (attempt %d, failure %s)", observed.Status, observed.AttemptCount, failureKind)
 		case <-ticker.C:
 		}
 	}
