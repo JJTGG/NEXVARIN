@@ -23,8 +23,8 @@ import (
 
 const engineProcessDiagnosticLimit = 16 << 10
 
-// Retain a bounded tail of process output. Only allowlisted lifecycle messages
-// are queried; raw process output and credential-bearing env are never logged.
+// Retain a bounded tail of process output. Engine processes are queried only
+// for allowlisted lifecycle messages; raw credential-bearing output is never logged.
 type engineProcessOutput struct {
 	mu   sync.Mutex
 	tail []byte
@@ -58,6 +58,15 @@ func (output *engineProcessOutput) sawMessage(expected string) bool {
 		}
 	}
 	return false
+}
+
+// startupDiagnostic is restricted to infrastructure processes started before
+// secrets or application inputs are supplied. Never call it for engine
+// API, worker or ingress process output.
+func (output *engineProcessOutput) startupDiagnostic() string {
+	output.mu.Lock()
+	defer output.mu.Unlock()
+	return string(output.tail)
 }
 
 type engineTestProcess struct {
@@ -420,7 +429,11 @@ func startEngineTestBuildKit(t *testing.T) (*engineTestProcess, string, string) 
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		process.assertAlive(t)
+		select {
+		case <-process.done:
+			t.Fatalf("rootless BuildKit exited during startup: %v; bounded startup diagnostic: %q", process.waitErr, process.output.startupDiagnostic())
+		default:
+		}
 		probeContext, cancelProbe := context.WithTimeout(ctx, 2*time.Second)
 		probe := exec.CommandContext(probeContext, buildctl, "--addr", address, "debug", "workers")
 		probe.Env = environment
@@ -433,7 +446,7 @@ func startEngineTestBuildKit(t *testing.T) (*engineTestProcess, string, string) 
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatal("rootless BuildKit did not report an available worker")
+			t.Fatalf("rootless BuildKit did not report an available worker; bounded startup diagnostic: %q", process.output.startupDiagnostic())
 		case <-ticker.C:
 		}
 	}
