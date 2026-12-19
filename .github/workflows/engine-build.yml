@@ -49,7 +49,10 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install --yes postgresql-client podman uidmap slirp4netns apparmor runc
+          # Preserve Docker/containerd, which own the PostgreSQL service.
+          # Docker's runtime or BuildKit's bundled runtime is sufficient.
+          sudo apt-get install --yes --no-remove postgresql-client podman uidmap slirp4netns apparmor
+          docker info --format '{{.ServerVersion}}' >/dev/null
           test "$(id -u)" != 0
           test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
           test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
@@ -62,6 +65,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Test actual authenticated host-side connectivity, not only the
+          # service container's internal health check.
+          ready=0
+          for attempt in $(seq 1 30); do
+            if PGCONNECT_TIMEOUT=2 psql "$TEST_DATABASE_URL" --no-psqlrc \
+              --set=ON_ERROR_STOP=1 --tuples-only --no-align \
+              -c "SELECT current_database() = 'nexvarin_test' AND current_user = 'nexvarin_test'" | grep -qx t; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" != 1 ]; then
+            echo "Disposable PostgreSQL is not reachable from the runner."
+            docker ps --format '{{.Names}} {{.Status}} {{.Ports}}'
+            exit 1
+          fi
           shopt -s nullglob
           migrations=(db/migrations/*.sql)
           test "${#migrations[@]}" -gt 0
@@ -201,6 +221,10 @@ jobs:
           rootlesskit_bin="$work_dir/rootlesskit"
           test -x "$buildkit_bin/buildkitd"
           test -x "$buildkit_bin/buildctl"
+          if ! test -x "$buildkit_bin/buildkit-runc" && ! command -v runc >/dev/null; then
+            echo "No compatible OCI runtime executable is available."
+            exit 1
+          fi
           test -x "$rootlesskit_bin/rootlesskit"
           "$buildkit_bin/buildkitd" --version | grep -F "$buildkit_version"
           "$buildkit_bin/buildctl" --version | grep -F "$buildkit_version"
