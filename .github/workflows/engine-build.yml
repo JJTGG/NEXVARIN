@@ -11,9 +11,9 @@ permissions:
 
 jobs:
   engine-build:
-    name: Real HTTPS Git, BuildKit and rootless Podman deployment
+    name: Real HTTPS Git, BuildKit, Podman and Caddy preview
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 70
     services:
       postgres:
         image: postgres:17-alpine
@@ -305,6 +305,21 @@ jobs:
           grep -E '^--- PASS: TestEngineMultiProcessDeploymentIntegration \(' "$work_dir/deploy-result.log"
           echo "Validated the actual BuildKit artifact in a rootless deployment with fixture HTTP response."
           echo "Live Caddy preview routing and failure recovery are not covered by this gate."
+
+      - name: Exercise live Caddy preview routing
+        shell: bash
+        env:
+          NEXVARIN_ENGINE_PREVIEW_INTEGRATION: "1"
+          NEXVARIN_HTTPS_GIT_INTEGRATION: "1"
+        run: |
+          set -euo pipefail
+          work_dir="$RUNNER_TEMP/nexvarin-engine-build"
+          NEXVARIN_ENGINE_TEST_BINARY="$work_dir/nexvarin" "$work_dir/engine.test" \
+            -test.run '^TestEngineMultiProcessPreviewIntegration$' -test.v -test.timeout=23m \
+            | tee "$work_dir/preview-result.log"
+          grep -E '^--- PASS: TestEngineMultiProcessPreviewIntegration \(' "$work_dir/preview-result.log"
+          echo "Validated live Caddy preview routing to the deployed source fixture."
+          echo "Restart and failure recovery are not covered by these gates."
 
       - name: Remove temporary fixture configuration and executable capability
         if: always()

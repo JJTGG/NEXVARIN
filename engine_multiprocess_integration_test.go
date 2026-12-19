@@ -357,13 +357,13 @@ type engineTestOrchestrator struct {
 	caddy   *caddyAdminIntegration
 }
 
-func startEngineTestOrchestrator(t *testing.T, binary string, fixture *operationStoreTestFixture, workerEnv []string) engineTestOrchestrator {
+func startEngineTestOrchestrator(t *testing.T, binary string, fixture *operationStoreTestFixture, workerEnv []string, caddyListenAddress string) engineTestOrchestrator {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	requireEmptyEngineTestWorkQueue(t, ctx, fixture)
 
-	caddy := startCaddyAdminIntegration(t)
+	caddy := startCaddyAdminIntegrationAt(t, caddyListenAddress)
 	serverRoutes, _ := caddy.readServerRoutes(t)
 	if len(caddyAdminIntegrationNamespaceRoutes(t, serverRoutes)) != 0 {
 		t.Fatal("Caddy fixture has unexpected NEXVARIN routes at startup")
@@ -417,7 +417,7 @@ func TestEngineProcessOrchestratorIntegration(t *testing.T) {
 	binary := configuredEngineTestBinary(t)
 	fixture := newOperationStoreTestFixture(t)
 
-	engine := startEngineTestOrchestrator(t, binary, fixture, nil)
+	engine := startEngineTestOrchestrator(t, binary, fixture, nil, "127.0.0.1:0")
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	path := "/v1/projects/" + fixture.projectID + "/repositories/" + fixture.repositoryID + "/operations"
@@ -531,17 +531,24 @@ func TestEngineMultiProcessBuildIntegration(t *testing.T) {
 	if os.Getenv("NEXVARIN_ENGINE_BUILD_INTEGRATION") != "1" {
 		t.Skip("rootless BuildKit multi-process build integration is opt-in")
 	}
-	runEngineMultiProcessBuild(t, false)
+	runEngineMultiProcessBuild(t, false, false)
 }
 
 func TestEngineMultiProcessDeploymentIntegration(t *testing.T) {
 	if os.Getenv("NEXVARIN_ENGINE_DEPLOY_INTEGRATION") != "1" {
 		t.Skip("real OCI artifact deployment integration is opt-in")
 	}
-	runEngineMultiProcessBuild(t, true)
+	runEngineMultiProcessBuild(t, true, false)
 }
 
-func runEngineMultiProcessBuild(t *testing.T, deploy bool) {
+func TestEngineMultiProcessPreviewIntegration(t *testing.T) {
+	if os.Getenv("NEXVARIN_ENGINE_PREVIEW_INTEGRATION") != "1" {
+		t.Skip("live Caddy preview routing integration is opt-in")
+	}
+	runEngineMultiProcessBuild(t, true, true)
+}
+
+func runEngineMultiProcessBuild(t *testing.T, deploy, preview bool) {
 	t.Helper()
 	if os.Getenv("NEXVARIN_ENGINE_TEST_BINARY") == "" ||
 		os.Getenv("NEXVARIN_HTTPS_GIT_INTEGRATION") != "1" ||
@@ -575,7 +582,11 @@ func runEngineMultiProcessBuild(t *testing.T, deploy bool) {
 		"NEXVARIN_PODMAN_PATH="+podman,
 		"NEXVARIN_GIT_CA_FILE="+git.caPath,
 	)
-	engine := startEngineTestOrchestrator(t, binary, fixture, workerEnv)
+	caddyListenAddress := "127.0.0.1:0"
+	if preview {
+		caddyListenAddress = engineTestListenAddress(t)
+	}
+	engine := startEngineTestOrchestrator(t, binary, fixture, workerEnv, caddyListenAddress)
 	path := "/v1/projects/" + fixture.projectID + "/repositories/" + fixture.repositoryID
 	body, err := json.Marshal(map[string]string{"operationType": "build", "sourceRevision": git.revision})
 	if err != nil {
@@ -651,7 +662,10 @@ func runEngineMultiProcessBuild(t *testing.T, deploy bool) {
 	}
 	t.Log("verified API-created build and stored OCI artifact SHA-256")
 	if deploy {
-		verifyEngineArtifactDeployment(t, fixture, engine, buildkit, podman, podmanEnv, artifact)
+		deploymentID, upstream := verifyEngineArtifactDeployment(t, fixture, engine, buildkit, podman, podmanEnv, artifact)
+		if preview {
+			verifyEnginePreviewRoute(t, fixture, engine, buildkit, deploymentID, upstream)
+		}
 	}
 	engine.worker.stop(t)
 	engine.ingress.stop(t)
@@ -776,7 +790,7 @@ func TestEngineTestPrivateStoragePath(t *testing.T) {
 	}
 }
 
-func verifyEngineArtifactDeployment(t *testing.T, fixture *operationStoreTestFixture, engine engineTestOrchestrator, buildkit *engineTestProcess, podman string, env []string, artifact artifactListItem) {
+func verifyEngineArtifactDeployment(t *testing.T, fixture *operationStoreTestFixture, engine engineTestOrchestrator, buildkit *engineTestProcess, podman string, env []string, artifact artifactListItem) (string, string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
@@ -958,4 +972,139 @@ func verifyEngineArtifactDeployment(t *testing.T, fixture *operationStoreTestFix
 		t.Fatal("running application did not return the expected source fixture response")
 	}
 	t.Log("verified exact BuildKit artifact deployment and rootless loopback application response")
+	return deploymentID, upstream
+}
+
+func verifyEnginePreviewRoute(t *testing.T, fixture *operationStoreTestFixture, engine engineTestOrchestrator, buildkit *engineTestProcess, deploymentID, upstream string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	hostname := "d-" + strings.ReplaceAll(deploymentID, "-", "") + ".preview.example.test"
+	var routeID, routeHostname, desired, observed, previewAddress, lastError string
+	var desiredGeneration, observedGeneration int64
+	var reconciled bool
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		for _, process := range []*engineTestProcess{engine.control, engine.worker, engine.ingress, buildkit} {
+			process.assertAlive(t)
+		}
+		select {
+		case <-engine.caddy.process.done:
+			t.Fatal("Caddy exited before preview route convergence")
+		default:
+		}
+		// No route records are inserted by the harness. Observe the actual
+		// ingress process discovering the ready deployment and projecting
+		// its preview hostname only after active Caddy reconciliation.
+		err := fixture.pool.QueryRow(ctx, `
+			SELECT COALESCE(r.id::text, ''), COALESCE(r.hostname, ''),
+			       COALESCE(r.desired_state, ''), COALESCE(r.observed_state, ''),
+			       COALESCE(r.desired_generation, 0), COALESCE(r.observed_generation, 0),
+			       COALESCE(d.preview_address, ''), COALESCE(r.last_error_code, ''),
+			       r.last_reconciled_at IS NOT NULL
+			FROM deployments d
+			LEFT JOIN deployment_routes r ON r.deployment_id=d.id
+			    AND r.project_id=d.project_id AND r.repository_id=d.repository_id
+			WHERE d.id=$1::uuid AND d.project_id=$2::uuid AND d.repository_id=$3::uuid
+			    AND d.upstream_address=$4 AND d.observed_state='ready'
+			    AND d.desired_state='active'
+		`, deploymentID, fixture.projectID, fixture.repositoryID, upstream).Scan(
+			&routeID, &routeHostname, &desired, &observed, &desiredGeneration,
+			&observedGeneration, &previewAddress, &lastError, &reconciled,
+		)
+		if err != nil {
+			t.Fatalf("could not observe the durable ready deployment and route: %v", err)
+		}
+		if routeID != "" && (routeHostname != hostname || desired != "active" || desiredGeneration < 1) {
+			t.Fatal("ingress discovered a route with unexpected hostname or desired state")
+		}
+		if observed == "active" && observedGeneration == desiredGeneration && desiredGeneration > 0 &&
+			previewAddress == hostname && reconciled && lastError == "" {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("preview route did not converge: desired=%q observed=%q generations=%d/%d error_code=%q", desired, observed, desiredGeneration, observedGeneration, lastError)
+		case <-ticker.C:
+		}
+	}
+	var count int
+	if err := fixture.pool.QueryRow(ctx, "SELECT count(*) FROM deployment_routes WHERE project_id=$1::uuid AND repository_id=$2::uuid", fixture.projectID, fixture.repositoryID).Scan(&count); err != nil || count != 1 {
+		t.Fatal("expected exactly one discovered fixture route")
+	}
+
+	// Independently read the actual live Caddy configuration and verify
+	// the route ID, exact host matcher and upstream, not just the DB state.
+	routes, _ := engine.caddy.readServerRoutes(t)
+	namespace := caddyAdminIntegrationNamespaceRoutes(t, routes)
+	if len(namespace) != 1 || len(routes) != 2 {
+		t.Fatal("Caddy route inventory does not contain exactly the fixture route and operator configuration")
+	}
+	raw, err := json.Marshal(namespace[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var installed caddyRouteJSON
+	if json.Unmarshal(raw, &installed) != nil || installed.ID != "nexvarin-route-"+routeID ||
+		len(installed.Match) != 1 || len(installed.Match[0].Host) != 1 || installed.Match[0].Host[0] != hostname ||
+		len(installed.Handle) != 1 || installed.Handle[0].Handler != "reverse_proxy" ||
+		len(installed.Handle[0].Upstreams) != 1 || installed.Handle[0].Upstreams[0].Dial != upstream {
+		t.Fatal("live Caddy route does not match the durable route and verified Podman upstream")
+	}
+	operatorPresent := false
+	for _, route := range routes {
+		if route["@id"] == caddyAdminIntegrationOperatorRouteID {
+			operatorPresent = true
+		}
+	}
+	if !operatorPresent {
+		t.Fatal("operator-owned Caddy route was modified or removed")
+	}
+
+	// Send the request to Caddy's distinct loopback listener. Set the Host
+	// header explicitly so the request cannot bypass Caddy through DNS.
+	address := engine.caddy.listenAddress
+	host, port, err := net.SplitHostPort(address)
+	number, portErr := strconv.Atoi(port)
+	if err != nil || portErr != nil || host != "127.0.0.1" || number < 1 || number > 65535 || address == upstream {
+		t.Fatal("Caddy listener is not a distinct loopback endpoint")
+	}
+	transport := &http.Transport{}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   2 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	probe := func(requestHost string) (int, string) {
+		t.Helper()
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+address+"/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Host = requestHost
+		reply, err := client.Do(request)
+		if err != nil {
+			t.Fatalf("Caddy HTTP request for %q failed: %v", requestHost, err)
+		}
+		defer reply.Body.Close()
+		content, err := io.ReadAll(io.LimitReader(reply.Body, 1024))
+		if err != nil {
+			t.Fatal("could not read Caddy HTTP response")
+		}
+		return reply.StatusCode, string(content)
+	}
+	if status, body := probe(hostname); status != http.StatusOK || body != controlledGitFixtureResponse {
+		t.Fatalf("Caddy preview did not return the fixture response (HTTP %d)", status)
+	}
+	if _, body := probe("unregistered.preview.example.test"); body == controlledGitFixtureResponse {
+		t.Fatal("unregistered preview hostname reached the fixture application")
+	}
+	if status, body := probe("operator.preview.example.test"); status != http.StatusOK || body != "operator-owned" {
+		t.Fatalf("operator-owned route no longer serves its original response (HTTP %d)", status)
+	}
+	t.Log("verified discovered preview route, live Caddy reverse proxy and hostname isolation")
 }
