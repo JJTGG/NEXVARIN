@@ -710,11 +710,70 @@ func isolatedEnginePodmanEnvironment(t *testing.T, podman string) []string {
 	if err != nil || code != 0 || mode != "true" {
 		t.Fatal("isolated Podman is not confirmed rootless")
 	}
-	paths, code, err := engineTestPodmanCommand(ctx, podman, env, "info", "--format", "{{.Store.GraphRoot}}\n{{.Store.RunRoot}}")
-	if err != nil || code != 0 || paths != graph+"\n"+run {
-		t.Fatal("Podman did not select the private graphroot and runroot; refusing deployment")
+	// Podman versions can normalize rootless storage paths or place
+	// transient state below XDG_RUNTIME_DIR. Verify the actual resolved
+	// storage paths instead of requiring a particular textual spelling.
+	info, code, err := engineTestPodmanCommand(ctx, podman, env, "info", "--format", "{{json .Store}}")
+	var store struct {
+		GraphRoot       string `json:"graphRoot"`
+		RunRoot         string `json:"runRoot"`
+		GraphDriverName string `json:"graphDriverName"`
+	}
+	if err != nil || code != 0 || json.Unmarshal([]byte(info), &store) != nil {
+		t.Fatalf("could not inspect isolated Podman storage (exit %d)", code)
+	}
+	if store.GraphDriverName != "vfs" ||
+		!engineTestPrivateStoragePath(root, store.GraphRoot) ||
+		!engineTestPrivateStoragePath(root, store.RunRoot) ||
+		store.GraphRoot == store.RunRoot {
+		t.Fatalf("Podman did not select isolated VFS storage; graphroot=%q runroot=%q driver=%q; refusing deployment", store.GraphRoot, store.RunRoot, store.GraphDriverName)
 	}
 	return env
+}
+
+func engineTestPrivateStoragePath(root, candidate string) bool {
+	if !filepath.IsAbs(root) || !filepath.IsAbs(candidate) {
+		return false
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	resolvedPath, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return false
+	}
+	relative, err := filepath.Rel(resolvedRoot, resolvedPath)
+	return err == nil && relative != "." && relative != ".." &&
+		!strings.HasPrefix(relative, ".."+string(filepath.Separator))
+}
+
+func TestEngineTestPrivateStoragePath(t *testing.T) {
+	root := t.TempDir()
+	inside := filepath.Join(root, "graph")
+	outside := t.TempDir()
+	if err := os.Mkdir(inside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "escape")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{inside, true},
+		{root, false},
+		{outside, false},
+		{link, false},
+		{"relative", false},
+		{filepath.Join(root, "missing"), false},
+	} {
+		if got := engineTestPrivateStoragePath(root, tc.path); got != tc.want {
+			t.Errorf("private storage path %q: got %t, want %t", tc.path, got, tc.want)
+		}
+	}
 }
 
 func verifyEngineArtifactDeployment(t *testing.T, fixture *operationStoreTestFixture, engine engineTestOrchestrator, buildkit *engineTestProcess, podman string, env []string, artifact artifactListItem) {
