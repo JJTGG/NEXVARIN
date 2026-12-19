@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -529,6 +531,18 @@ func TestEngineMultiProcessBuildIntegration(t *testing.T) {
 	if os.Getenv("NEXVARIN_ENGINE_BUILD_INTEGRATION") != "1" {
 		t.Skip("rootless BuildKit multi-process build integration is opt-in")
 	}
+	runEngineMultiProcessBuild(t, false)
+}
+
+func TestEngineMultiProcessDeploymentIntegration(t *testing.T) {
+	if os.Getenv("NEXVARIN_ENGINE_DEPLOY_INTEGRATION") != "1" {
+		t.Skip("real OCI artifact deployment integration is opt-in")
+	}
+	runEngineMultiProcessBuild(t, true)
+}
+
+func runEngineMultiProcessBuild(t *testing.T, deploy bool) {
+	t.Helper()
 	if os.Getenv("NEXVARIN_ENGINE_TEST_BINARY") == "" ||
 		os.Getenv("NEXVARIN_HTTPS_GIT_INTEGRATION") != "1" ||
 		os.Getenv("TEST_DATABASE_URL") == "" || os.Getenv("CADDY_TEST_BINARY") == "" {
@@ -545,7 +559,13 @@ func TestEngineMultiProcessBuildIntegration(t *testing.T) {
 	}
 	podman := requireEngineTestExecutable(t, "NEXVARIN_PODMAN_PATH")
 	artifacts := t.TempDir()
-	workerEnv := append(engineTestBaseEnv(t.TempDir()),
+	baseEnv := engineTestBaseEnv(t.TempDir())
+	var podmanEnv []string
+	if deploy {
+		podmanEnv = isolatedEnginePodmanEnvironment(t, podman)
+		baseEnv = append([]string(nil), podmanEnv...)
+	}
+	workerEnv := append(baseEnv,
 		"NEXVARIN_PROCESS=worker",
 		"DATABASE_URL="+os.Getenv("TEST_DATABASE_URL"),
 		"NEXVARIN_WORKER_ID=multiprocess-build-worker",
@@ -630,8 +650,253 @@ func TestEngineMultiProcessBuildIntegration(t *testing.T) {
 		t.Fatal("stored archive bytes do not match the API artifact digest")
 	}
 	t.Log("verified API-created build and stored OCI artifact SHA-256")
+	if deploy {
+		verifyEngineArtifactDeployment(t, fixture, engine, buildkit, podman, podmanEnv, artifact)
+	}
 	engine.worker.stop(t)
 	engine.ingress.stop(t)
 	engine.control.stop(t)
 	buildkit.stop(t)
+}
+
+func engineTestPodmanCommand(ctx context.Context, podman string, env []string, args ...string) (string, int, error) {
+	commandCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(commandCtx, podman, args...)
+	cmd.Env = env
+	output := operationWorkerDeployPodmanLimitedOutput{limit: operationWorkerDeployPodmanOutputLimit}
+	cmd.Stdout = &output
+	cmd.Stderr = io.Discard
+	err := cmd.Run()
+	if commandCtx.Err() != nil {
+		return "", -1, commandCtx.Err()
+	}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return "", exitErr.ExitCode(), nil
+		}
+		return "", -1, err
+	}
+	return strings.TrimSpace(string(output.data)), 0, nil
+}
+
+func isolatedEnginePodmanEnvironment(t *testing.T, podman string) []string {
+	t.Helper()
+	root := t.TempDir()
+	for _, name := range []string{"home", "data", "config", "runtime", "graph", "run"} {
+		if err := os.Mkdir(filepath.Join(root, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	graph := filepath.Join(root, "graph")
+	run := filepath.Join(root, "run")
+	conf := filepath.Join(root, "storage.conf")
+	// A scratch image is sufficient for acceptance. VFS avoids depending on
+	// the user's overlay configuration or sharing the host's image store.
+	content := fmt.Sprintf("[storage]\ndriver = %q\ngraphroot = %q\nrunroot = %q\nrootless_storage_path = %q\n", "vfs", graph, run, graph)
+	if err := os.WriteFile(conf, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := append(engineTestBaseEnv(filepath.Join(root, "home")),
+		"XDG_DATA_HOME="+filepath.Join(root, "data"),
+		"XDG_CONFIG_HOME="+filepath.Join(root, "config"),
+		"XDG_RUNTIME_DIR="+filepath.Join(root, "runtime"),
+		"CONTAINERS_STORAGE_CONF="+conf,
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	mode, code, err := engineTestPodmanCommand(ctx, podman, env, "info", "--format", "{{.Host.Security.Rootless}}")
+	if err != nil || code != 0 || mode != "true" {
+		t.Fatal("isolated Podman is not confirmed rootless")
+	}
+	paths, code, err := engineTestPodmanCommand(ctx, podman, env, "info", "--format", "{{.Store.GraphRoot}}\n{{.Store.RunRoot}}")
+	if err != nil || code != 0 || paths != graph+"\n"+run {
+		t.Fatal("Podman did not select the private graphroot and runroot; refusing deployment")
+	}
+	return env
+}
+
+func verifyEngineArtifactDeployment(t *testing.T, fixture *operationStoreTestFixture, engine engineTestOrchestrator, buildkit *engineTestProcess, podman string, env []string, artifact artifactListItem) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	defer cancel()
+	image, err := operationWorkerBuildImageReference(artifact.BuildOperationID)
+	if err != nil || image != artifact.ImageReference {
+		t.Fatal("build artifact does not have its expected operation-scoped image reference")
+	}
+	// Register cleanup before dispatch, including when the API response is
+	// lost after durable creation. Only this fixture's recorded deployment
+	// identities and this build's verified image reference may be removed.
+	t.Cleanup(func() {
+		engine.worker.stop(t)
+		engine.ingress.stop(t)
+		engine.control.stop(t)
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), time.Minute)
+		defer cancelCleanup()
+		rows, err := fixture.pool.Query(cleanupCtx, `SELECT id::text, last_operation_id::text FROM deployments WHERE project_id=$1::uuid AND repository_id=$2::uuid AND artifact_id=$3::uuid`, fixture.projectID, fixture.repositoryID, artifact.ID)
+		if err != nil {
+			t.Error("could not discover fixture-owned deployment resources for cleanup")
+			return
+		}
+		for rows.Next() {
+			var id, operationID string
+			if err := rows.Scan(&id, &operationID); err != nil {
+				t.Error("could not read fixture deployment identity for cleanup")
+				continue
+			}
+			name := operationWorkerDeployPodmanContainerName(id)
+			_, code, err := engineTestPodmanCommand(cleanupCtx, podman, env, "container", "exists", name)
+			if err == nil && code == 1 {
+				continue
+			}
+			if err != nil || code != 0 {
+				t.Error("could not verify fixture-owned Podman container existence")
+				continue
+			}
+			// Confirm ownership rather than removing a conflicting object.
+			label, code, err := engineTestPodmanCommand(cleanupCtx, podman, env, "container", "inspect", "--format", "{{index .Config.Labels \"io.nexvarin.operation-id\"}}", name)
+			if err != nil || code != 0 || label != operationID {
+				t.Error("refusing cleanup of a container without the fixture operation label")
+				continue
+			}
+			if _, code, err := engineTestPodmanCommand(cleanupCtx, podman, env, "container", "rm", "--force", name); err != nil || code != 0 {
+				t.Error("could not remove fixture-owned deployment container")
+			}
+		}
+		if rows.Err() != nil {
+			t.Error("could not enumerate all fixture-owned deployments")
+		}
+		rows.Close()
+		_, code, err := engineTestPodmanCommand(cleanupCtx, podman, env, "image", "exists", image)
+		if err != nil || code != 0 && code != 1 {
+			t.Error("could not establish fixture image existence during cleanup")
+		} else if code == 0 {
+			if _, code, err := engineTestPodmanCommand(cleanupCtx, podman, env, "image", "rm", image); err != nil || code != 0 {
+				t.Error("could not remove fixture-owned image")
+			}
+		}
+		// Ingress may have discovered a route during the deployment test.
+		// Remove only this project's routes before its fixture FK cleanup.
+		if _, err := fixture.pool.Exec(cleanupCtx, "DELETE FROM deployment_routes WHERE project_id=$1::uuid", fixture.projectID); err != nil {
+			t.Error("could not remove fixture-owned deployment routes")
+		}
+	})
+
+	path := "/v1/projects/" + fixture.projectID + "/repositories/" + fixture.repositoryID + "/operations"
+	body, err := json.Marshal(map[string]any{"operationType": "deploy", "artifactId": artifact.ID, "applicationPort": controlledGitFixturePort})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, _, _, err := engine.api.request(ctx, http.MethodPost, path, false, "fixture-deploy", body)
+	if err != nil || status != http.StatusUnauthorized {
+		t.Fatalf("unauthorized deployment submission: status %d, error %v", status, err)
+	}
+	status, headers, response, err := engine.api.request(ctx, http.MethodPost, path, true, "fixture-deploy", body)
+	var operation operationRecord
+	if err != nil || status != http.StatusAccepted || headers.Get("Idempotency-Replayed") != "false" ||
+		json.Unmarshal(response, &operation) != nil || operation.ID == "" ||
+		operation.ProjectID != fixture.projectID || operation.RepositoryID != fixture.repositoryID ||
+		operation.OperationType != operationTypeDeploy {
+		t.Fatalf("authenticated deployment was not durably accepted: status %d, error %v", status, err)
+	}
+	status, headers, response, err = engine.api.request(ctx, http.MethodPost, path, true, "fixture-deploy", body)
+	var replay operationRecord
+	if err != nil || status != http.StatusOK || headers.Get("Idempotency-Replayed") != "true" ||
+		json.Unmarshal(response, &replay) != nil || replay.ID != operation.ID {
+		t.Fatal("deployment idempotency replay did not return the same operation")
+	}
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		for _, process := range []*engineTestProcess{engine.control, engine.worker, engine.ingress, buildkit} {
+			process.assertAlive(t)
+		}
+		status, _, response, err = engine.api.request(ctx, http.MethodGet, "/v1/operations/"+operation.ID, true, "", nil)
+		var observed operationRecord
+		if err != nil || status != http.StatusOK || json.Unmarshal(response, &observed) != nil || observed.ID != operation.ID {
+			t.Fatalf("inspect deploy operation: status %d, error %v", status, err)
+		}
+		if string(observed.Status) == "succeeded" {
+			break
+		}
+		switch string(observed.Status) {
+		case "failed", "needs_reconciliation", "cancelled":
+			t.Fatalf("deployment reached unsuccessful state %q (attempt %d)", observed.Status, observed.AttemptCount)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("deployment did not complete; last observed state %q", observed.Status)
+		case <-ticker.C:
+		}
+	}
+	var count int
+	var deploymentID, upstream, containerID string
+	if err := fixture.pool.QueryRow(ctx, `SELECT count(*) FROM deployments WHERE project_id=$1::uuid AND repository_id=$2::uuid`, fixture.projectID, fixture.repositoryID).Scan(&count); err != nil || count != 1 {
+		t.Fatal("expected exactly one durable deployment for the fixture")
+	}
+	if err := fixture.pool.QueryRow(ctx, `SELECT id::text, upstream_address, runtime_instance_ref FROM deployments WHERE project_id=$1::uuid AND repository_id=$2::uuid AND artifact_id=$3::uuid AND last_operation_id=$4::uuid AND desired_state='active' AND observed_state='ready'`, fixture.projectID, fixture.repositoryID, artifact.ID, operation.ID).Scan(&deploymentID, &upstream, &containerID); err != nil {
+		t.Fatal("durable ready deployment does not match the accepted artifact and operation")
+	}
+	host, port, err := net.SplitHostPort(upstream)
+	portNumber, portErr := strconv.Atoi(port)
+	if err != nil || host != "127.0.0.1" || portErr != nil || portNumber < 1 || portNumber > 65535 {
+		t.Fatal("persisted upstream is not a canonical loopback binding")
+	}
+	name := operationWorkerDeployPodmanContainerName(deploymentID)
+	raw, code, err := engineTestPodmanCommand(ctx, podman, env, "container", "inspect", name)
+	var containers []struct {
+		ID    string `json:"Id"`
+		Image string `json:"Image"`
+		State struct {
+			Running bool `json:"Running"`
+		} `json:"State"`
+		Config struct {
+			Labels map[string]string `json:"Labels"`
+		} `json:"Config"`
+	}
+	if err != nil || code != 0 || json.Unmarshal([]byte(raw), &containers) != nil || len(containers) != 1 {
+		t.Fatal("could not independently inspect deployed container")
+	}
+	instance := containers[0]
+	labels := instance.Config.Labels
+	if instance.ID != containerID || !instance.State.Running ||
+		labels[operationWorkerDeployPodmanOperationLabel] != operation.ID ||
+		labels[operationWorkerDeployPodmanDeploymentLabel] != deploymentID ||
+		labels[operationWorkerDeployPodmanDigestLabel] != artifact.ContentDigest ||
+		labels[operationWorkerDeployPodmanImageLabel] != image ||
+		labels[operationWorkerDeployPodmanApplicationPortLabel] != strconv.Itoa(controlledGitFixturePort) {
+		t.Fatal("running container identity or provenance does not match the durable deployment")
+	}
+	imageID, code, err := engineTestPodmanCommand(ctx, podman, env, "image", "inspect", "--format", "{{.Id}}", image)
+	if err != nil || code != 0 || strings.TrimPrefix(imageID, "sha256:") != strings.TrimPrefix(instance.Image, "sha256:") {
+		t.Fatal("running container image is not the loaded build image")
+	}
+	mapping, code, err := engineTestPodmanCommand(ctx, podman, env, "port", name)
+	if err != nil || code != 0 || mapping != strconv.Itoa(controlledGitFixturePort)+"/tcp -> "+upstream {
+		t.Fatal("actual Podman published ports do not match the exclusive loopback upstream")
+	}
+	transport := &http.Transport{}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   2 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+upstream+"/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := client.Do(request)
+	if err != nil {
+		t.Fatal("fixture application did not answer on verified loopback upstream")
+	}
+	defer reply.Body.Close()
+	content, err := io.ReadAll(io.LimitReader(reply.Body, 1024))
+	if err != nil || reply.StatusCode != http.StatusOK || string(content) != controlledGitFixtureResponse {
+		t.Fatal("running application did not return the expected source fixture response")
+	}
+	t.Log("verified exact BuildKit artifact deployment and rootless loopback application response")
 }
