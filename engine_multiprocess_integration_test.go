@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -394,6 +395,13 @@ func startEngineTestBuildKit(t *testing.T) (*engineTestProcess, string, string) 
 	if os.Geteuid() == 0 {
 		t.Fatal("BuildKit integration must run as a non-root user")
 	}
+	// BuildKit uses USER to select its rootless configuration defaults.
+	// Resolve the actual runner identity rather than inheriting arbitrary
+	// shell environment values into the isolated daemon.
+	runner, err := user.Current()
+	if err != nil || runner.Username == "" || runner.Username == "root" || runner.Uid == "0" {
+		t.Fatal("could not establish the non-root BuildKit runner identity")
+	}
 	rootlesskit := requireEngineTestExecutable(t, "NEXVARIN_TEST_ROOTLESSKIT")
 	buildkitd := requireEngineTestExecutable(t, "NEXVARIN_TEST_BUILDKITD")
 	buildctl := requireEngineTestExecutable(t, "NEXVARIN_TEST_BUILDCTL")
@@ -415,12 +423,16 @@ func startEngineTestBuildKit(t *testing.T) (*engineTestProcess, string, string) 
 		t.Fatal(err)
 	}
 	address := "unix://" + filepath.Join(root, "buildkit.sock")
-	environment := append(engineTestBaseEnv(home), "XDG_RUNTIME_DIR="+runtimeDir)
+	environment := append(engineTestBaseEnv(home),
+		"USER="+runner.Username,
+		"XDG_RUNTIME_DIR="+runtimeDir,
+	)
 	process := startEngineTestProcess(t, "rootless BuildKit", rootlesskit, environment,
 		"--state-dir="+filepath.Join(root, "rootlesskit"),
 		"--net=slirp4netns", "--copy-up=/etc", "--disable-host-loopback", "--",
 		buildkitd, "--rootless", "--root", filepath.Join(root, "state"),
-		"--addr", address, "--oci-worker=true", "--containerd-worker=false",
+		"--addr", address, "--otel-socket-path", filepath.Join(runtimeDir, "otel-grpc.sock"),
+		"--oci-worker=true", "--containerd-worker=false",
 		"--oci-worker-snapshotter=native",
 	)
 
