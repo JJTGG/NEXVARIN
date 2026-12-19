@@ -1,0 +1,363 @@
+name: NEXVARIN engine build acceptance
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  engine-build:
+    name: Real HTTPS Git, BuildKit, Podman and Caddy preview
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: nexvarin_test
+          POSTGRES_USER: nexvarin_test
+          POSTGRES_PASSWORD: nexvarin_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nexvarin_test -d nexvarin_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://nexvarin_test:nexvarin_test@127.0.0.1:5432/nexvarin_test?sslmode=disable
+      NEXVARIN_PODMAN_PATH: /usr/bin/podman
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Install Linux test prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          # Preserve Docker/containerd, which own the PostgreSQL service.
+          # Docker's runtime or BuildKit's bundled runtime is sufficient.
+          sudo apt-get install --yes --no-remove postgresql-client podman uidmap slirp4netns apparmor
+          docker info --format '{{.ServerVersion}}' >/dev/null
+          test "$(id -u)" != 0
+          test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
+          test "$(cat /proc/sys/user/max_user_namespaces)" -gt 0
+          for file in /etc/subuid /etc/subgid; do
+            awk -F: -v user="$(id -un)" '$1 == user && $3 >= 65536 { found = 1 } END { exit !found }' "$file"
+          done
+
+      - name: Apply migrations to disposable database
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Test actual authenticated host-side connectivity, not only the
+          # service container's internal health check.
+          ready=0
+          for attempt in $(seq 1 30); do
+            if PGCONNECT_TIMEOUT=2 psql "$TEST_DATABASE_URL" --no-psqlrc \
+              --set=ON_ERROR_STOP=1 --tuples-only --no-align \
+              -c "SELECT current_database() = 'nexvarin_test' AND current_user = 'nexvarin_test'" | grep -qx t; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" != 1 ]; then
+            echo "Disposable PostgreSQL is not reachable from the runner."
+            docker ps --format '{{.Names}} {{.Status}} {{.Ports}}'
+            exit 1
+          fi
+          shopt -s nullglob
+          migrations=(db/migrations/*.sql)
+          test "${#migrations[@]}" -gt 0
+          for migration in "${migrations[@]}"; do
+            psql "$TEST_DATABASE_URL" --no-psqlrc --set=ON_ERROR_STOP=1 \
+              --single-transaction --file="$migration"
+          done
+          psql "$TEST_DATABASE_URL" --no-psqlrc --set=ON_ERROR_STOP=1 \
+            -c 'SELECT id FROM public.deployment_routes LIMIT 0'
+
+      - name: Resolve Go dependencies
+        run: go mod tidy
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3.10.1
+
+      - name: Download and verify pinned Caddy
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          version="2.11.9"
+          asset="caddy_${version}_linux_amd64.tar.gz"
+          base_url="https://github.com/caddyserver/caddy/releases/download/v${version}"
+          work_dir="${RUNNER_TEMP}/caddy-${version}"
+
+          mkdir -p "$work_dir"
+          cd "$work_dir"
+
+          curl --fail --location --retry 3 --retry-all-errors \
+            --silent --show-error \
+            "${base_url}/caddy_${version}_checksums.txt" \
+            --output checksums.txt
+
+          curl --fail --location --retry 3 --retry-all-errors \
+            --silent --show-error \
+            "${base_url}/caddy_${version}_checksums.txt.pem" \
+            --output checksums.txt.pem
+
+          curl --fail --location --retry 3 --retry-all-errors \
+            --silent --show-error \
+            "${base_url}/caddy_${version}_checksums.txt.sig" \
+            --output checksums.txt.sig
+
+          COSIGN_EXPERIMENTAL=1 cosign verify-blob \
+            --certificate checksums.txt.pem \
+            --signature checksums.txt.sig \
+            --certificate-identity "https://github.com/caddyserver/caddy/.github/workflows/release.yml@refs/tags/v${version}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            checksums.txt
+
+          checksum_line="$(awk -v target="$asset" '
+            {
+              hash = $1
+
+              if (length(hash) != 128 || hash !~ /^[[:xdigit:]]+$/) {
+                next
+              }
+
+              filename = $NF
+              sub(/^\*/, "", filename)
+              sub(/^.*\//, "", filename)
+
+              if (filename == target) {
+                print hash "  " target
+                matches++
+              }
+            }
+            END {
+              if (matches != 1) {
+                exit 1
+              }
+            }
+          ' checksums.txt)"
+
+          if [ -z "$checksum_line" ]; then
+            echo "The signed manifest has no unique SHA-512 entry for ${asset}."
+            exit 1
+          fi
+
+          curl --fail --location --retry 3 --retry-all-errors \
+            --silent --show-error \
+            "${base_url}/${asset}" \
+            --output "$asset"
+
+          printf '%s\n' "$checksum_line" | sha512sum --check --strict -
+
+          tar -xzf "$asset" -C "$work_dir"
+
+          test -x "$work_dir/caddy"
+
+          version_output="$("$work_dir/caddy" version)"
+          printf 'Verified Caddy binary: %s\n' "$version_output"
+
+          case "$version_output" in
+            "v${version}"*) ;;
+            *)
+              echo "The downloaded Caddy binary has an unexpected version."
+              exit 1
+              ;;
+          esac
+
+          echo "CADDY_TEST_BINARY=$work_dir/caddy" >> "$GITHUB_ENV"
+
+      - name: Download and verify pinned rootless build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work_dir="$RUNNER_TEMP/nexvarin-build-dependencies"
+          mkdir "$work_dir"
+          cd "$work_dir"
+
+          buildkit_version=v0.35.2
+          buildkit_asset="buildkit-${buildkit_version}.linux-amd64.tar.gz"
+          rootlesskit_version=v3.3.0
+          rootlesskit_asset=rootlesskit-x86_64.tar.gz
+          rootlesskit_base="https://github.com/rootless-containers/rootlesskit/releases/download/$rootlesskit_version"
+
+          download() {
+            curl --fail --location --retry 3 --retry-all-errors \
+              --silent --show-error "$1" --output "$2"
+          }
+
+          # SHA-256 values from the official release asset metadata.
+          buildkit_digest=4c4f173e211d644cc02b04f6af5701d570888edcc28509e2b2835fa1cff49b67
+          rootlesskit_digest=0e757c8f80510d764df8c9a5f169805580b48d02329f0a200900e261ecec27ed
+          download "https://github.com/moby/buildkit/releases/download/$buildkit_version/$buildkit_asset" "$buildkit_asset"
+          printf '%s  %s\n' "$buildkit_digest" "$buildkit_asset" | sha256sum --check --strict -
+          download "$rootlesskit_base/$rootlesskit_asset" "$rootlesskit_asset"
+          printf '%s  %s\n' "$rootlesskit_digest" "$rootlesskit_asset" | sha256sum --check --strict -
+
+          mkdir buildkit rootlesskit
+          tar -xzf "$buildkit_asset" -C buildkit
+          tar -xzf "$rootlesskit_asset" -C rootlesskit
+          buildkit_bin="$work_dir/buildkit/bin"
+          rootlesskit_bin="$work_dir/rootlesskit"
+          test -x "$buildkit_bin/buildkitd"
+          test -x "$buildkit_bin/buildctl"
+          if ! test -x "$buildkit_bin/buildkit-runc" && ! command -v runc >/dev/null; then
+            echo "No compatible OCI runtime executable is available."
+            exit 1
+          fi
+          test -x "$rootlesskit_bin/rootlesskit"
+          "$buildkit_bin/buildkitd" --version | grep -F "$buildkit_version"
+          "$buildkit_bin/buildctl" --version | grep -F "$buildkit_version"
+          "$rootlesskit_bin/rootlesskit" --version | grep -E '(^|[[:space:]])v?3\.3\.0([[:space:]]|$)'
+
+          printf '%s\n' "$buildkit_bin" "$rootlesskit_bin" >> "$GITHUB_PATH"
+          printf 'NEXVARIN_TEST_BUILDKITD=%s\n' "$buildkit_bin/buildkitd" >> "$GITHUB_ENV"
+          printf 'NEXVARIN_TEST_BUILDCTL=%s\n' "$buildkit_bin/buildctl" >> "$GITHUB_ENV"
+
+      - name: Apply test-only RootlessKit AppArmor exception
+        shell: bash
+        run: |
+          set -euo pipefail
+          work_dir="$RUNNER_TEMP/nexvarin-build-dependencies"
+          install_dir=/usr/local/libexec/nexvarin-ci-engine
+          profile_path=/etc/apparmor.d/nexvarin-ci-engine-rootlesskit
+          sudo test ! -e "$install_dir"
+          sudo test ! -e "$profile_path"
+          touch "$work_dir/apparmor-owned"
+          sudo install -d -m 0755 "$install_dir"
+          sudo install -m 0755 "$work_dir/rootlesskit/rootlesskit" "$install_dir/rootlesskit"
+          sudo tee "$profile_path" >/dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          /usr/local/libexec/nexvarin-ci-engine/rootlesskit flags=(unconfined) {
+            userns,
+          }
+          EOF
+          sudo apparmor_parser --replace "$profile_path"
+          sudo grep -Fq "$install_dir/rootlesskit" /sys/kernel/security/apparmor/profiles
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
+          printf 'NEXVARIN_TEST_ROOTLESSKIT=%s\n' "$install_dir/rootlesskit" >> "$GITHUB_ENV"
+
+      - name: Exercise real authenticated engine build
+        shell: bash
+        env:
+          NEXVARIN_ENGINE_BUILD_INTEGRATION: "1"
+          NEXVARIN_HTTPS_GIT_INTEGRATION: "1"
+        run: |
+          set -euo pipefail
+          umask 077
+          host=nexvarin-fixture.test
+          work_dir="$RUNNER_TEMP/nexvarin-engine-build"
+          mkdir "$work_dir"
+          binary="$work_dir/engine.test"
+          engine="$work_dir/nexvarin"
+
+          if getent ahosts "$host" >/dev/null; then
+            echo "Fixture hostname already resolves; refusing to replace it."
+            exit 1
+          fi
+
+          go build -o "$engine" .
+          go test -c -o "$binary" .
+          touch "$work_dir/host-mapping-owned"
+          printf '127.0.0.1 %s # nexvarin-ci-engine-build\n' "$host" | sudo tee -a /etc/hosts >/dev/null
+          sudo setcap cap_net_bind_service=ep "$binary"
+
+          NEXVARIN_ENGINE_TEST_BINARY="$engine" "$binary" \
+            -test.run '^TestEngineMultiProcessBuildIntegration$' -test.v -test.timeout=18m \
+            | tee "$work_dir/test-result.log"
+          grep -E '^--- PASS: TestEngineMultiProcessBuildIntegration \(' "$work_dir/test-result.log"
+          echo "Validated HTTPS Git to verified OCI archive through the compiled engine."
+          echo "Build-only acceptance passed; testing independent API restart next."
+
+      - name: Exercise API process restart and durable state recovery
+        shell: bash
+        env:
+          NEXVARIN_ENGINE_API_RECOVERY_INTEGRATION: "1"
+          NEXVARIN_HTTPS_GIT_INTEGRATION: "1"
+        run: |
+          set -euo pipefail
+          umask 077
+          work_dir="$RUNNER_TEMP/nexvarin-engine-build"
+          NEXVARIN_ENGINE_TEST_BINARY="$work_dir/nexvarin" "$work_dir/engine.test" \
+            -test.run '^TestEngineMultiProcessAPIRecoveryIntegration$' -test.v -test.timeout=18m \
+            | tee "$work_dir/api-recovery-result.log"
+          grep -E '^--- PASS: TestEngineMultiProcessAPIRecoveryIntegration \(' "$work_dir/api-recovery-result.log"
+          echo "Validated API restart with preserved operation and artifact identity."
+          echo "Interrupted worker/ingress execution and dependency failure recovery remain outstanding."
+
+      - name: Exercise real API-driven OCI deployment
+        shell: bash
+        env:
+          NEXVARIN_ENGINE_DEPLOY_INTEGRATION: "1"
+          NEXVARIN_HTTPS_GIT_INTEGRATION: "1"
+        run: |
+          set -euo pipefail
+          umask 077
+          work_dir="$RUNNER_TEMP/nexvarin-engine-build"
+          NEXVARIN_ENGINE_TEST_BINARY="$work_dir/nexvarin" "$work_dir/engine.test" \
+            -test.run '^TestEngineMultiProcessDeploymentIntegration$' -test.v -test.timeout=22m \
+            | tee "$work_dir/deploy-result.log"
+          grep -E '^--- PASS: TestEngineMultiProcessDeploymentIntegration \(' "$work_dir/deploy-result.log"
+          echo "Validated the actual BuildKit artifact in a rootless deployment with fixture HTTP response."
+          echo "Live Caddy preview routing and failure recovery are not covered by this gate."
+
+      - name: Exercise live Caddy preview routing
+        shell: bash
+        env:
+          NEXVARIN_ENGINE_PREVIEW_INTEGRATION: "1"
+          NEXVARIN_HTTPS_GIT_INTEGRATION: "1"
+        run: |
+          set -euo pipefail
+          umask 077
+          work_dir="$RUNNER_TEMP/nexvarin-engine-build"
+          NEXVARIN_ENGINE_TEST_BINARY="$work_dir/nexvarin" "$work_dir/engine.test" \
+            -test.run '^TestEngineMultiProcessPreviewIntegration$' -test.v -test.timeout=23m \
+            | tee "$work_dir/preview-result.log"
+          grep -E '^--- PASS: TestEngineMultiProcessPreviewIntegration \(' "$work_dir/preview-result.log"
+          echo "Validated live Caddy preview routing to the deployed source fixture."
+          echo "Worker/ingress interruption and dependency failure recovery are not covered by these gates."
+
+      - name: Remove temporary fixture configuration and executable capability
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          work_dir="$RUNNER_TEMP/nexvarin-engine-build"
+          if [ -f "$work_dir/host-mapping-owned" ]; then
+            sudo sed -i '/^127[.]0[.]0[.]1 nexvarin-fixture[.]test # nexvarin-ci-engine-build$/d' /etc/hosts
+          fi
+          rm -f -- "$work_dir/engine.test" "$work_dir/nexvarin" "$work_dir/host-mapping-owned"
+          cleanup_status=0
+          dependencies="$RUNNER_TEMP/nexvarin-build-dependencies"
+          if [ -f "$dependencies/apparmor-owned" ]; then
+            profile_path=/etc/apparmor.d/nexvarin-ci-engine-rootlesskit
+            if sudo grep -Fq '/usr/local/libexec/nexvarin-ci-engine/rootlesskit' /sys/kernel/security/apparmor/profiles; then
+              sudo apparmor_parser --remove "$profile_path" || cleanup_status=1
+            fi
+            sudo rm -f -- "$profile_path" /usr/local/libexec/nexvarin-ci-engine/rootlesskit || cleanup_status=1
+            sudo rmdir /usr/local/libexec/nexvarin-ci-engine || cleanup_status=1
+          fi
+          rm -rf -- "$dependencies" "$work_dir" "$RUNNER_TEMP/caddy-2.11.9" || cleanup_status=1
+          exit "$cleanup_status"

@@ -36,6 +36,7 @@ type operationWorkerBuildExecutor struct {
 	BuildkitAddress   string
 	ArtifactDirectory string
 	BuildTimeout      time.Duration
+	GitCA             operationWorkerGitCA
 }
 
 type operationWorkerOCIArchiveMetadata struct {
@@ -189,10 +190,11 @@ func (executor operationWorkerBuildExecutor) Execute(
 		}
 	}
 
-	checkout, err := checkoutOperationWorkerSource(
+	checkout, err := checkoutOperationWorkerSourceWithCA(
 		ctx,
 		source,
 		revision,
+		executor.GitCA,
 	)
 	if err != nil {
 		if ctx.Err() != nil {

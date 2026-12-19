@@ -30,8 +30,10 @@ const (
 )
 
 type caddyAdminIntegration struct {
-	process *caddyAdminIntegrationProcess
-	client  *caddyAdminClient
+	process       *caddyAdminIntegrationProcess
+	client        *caddyAdminClient
+	socketPath    string
+	listenAddress string
 }
 
 type caddyAdminIntegrationProcess struct {
@@ -43,6 +45,14 @@ type caddyAdminIntegrationProcess struct {
 
 func startCaddyAdminIntegration(
 	t *testing.T,
+) *caddyAdminIntegration {
+	t.Helper()
+	return startCaddyAdminIntegrationAt(t, "127.0.0.1:0")
+}
+
+func startCaddyAdminIntegrationAt(
+	t *testing.T,
+	listenAddress string,
 ) *caddyAdminIntegration {
 	t.Helper()
 
@@ -100,7 +110,7 @@ func startCaddyAdminIntegration(
 		"caddy.json",
 	)
 
-	config := caddyAdminIntegrationConfig(socketPath)
+	config := caddyAdminIntegrationConfig(socketPath, listenAddress)
 
 	configBytes, err := json.MarshalIndent(config, "", "  ")
 	if err != nil {
@@ -151,8 +161,10 @@ func startCaddyAdminIntegration(
 	t.Cleanup(client.Close)
 
 	integration := &caddyAdminIntegration{
-		process: process,
-		client:  client,
+		process:       process,
+		client:        client,
+		socketPath:    socketPath,
+		listenAddress: listenAddress,
 	}
 
 	if err := integration.waitForAdminAPI(); err != nil {
@@ -170,6 +182,7 @@ func startCaddyAdminIntegration(
 
 func caddyAdminIntegrationConfig(
 	socketPath string,
+	listenAddress string,
 ) map[string]any {
 	return map[string]any{
 		"admin": map[string]any{
@@ -186,7 +199,7 @@ func caddyAdminIntegrationConfig(
 							"disable": true,
 						},
 						"listen": []string{
-							"127.0.0.1:0",
+							listenAddress,
 						},
 						"routes": []any{
 							map[string]any{
