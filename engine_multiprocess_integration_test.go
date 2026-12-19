@@ -70,13 +70,67 @@ func (output *engineProcessOutput) startupDiagnostic() string {
 	return string(output.tail)
 }
 
+// The pinned BuildKit release reports SIGTERM as an error after stopping its
+// gRPC server. RootlessKit propagates that exit status. Do not accept any
+// other nonzero result or expose raw post-build process output in test logs.
+func (output *engineProcessOutput) buildKitShutdownDiagnostic() string {
+	output.mu.Lock()
+	defer output.mu.Unlock()
+	return string(output.tail)
+}
+
+func expectedBuildKitTermination(exitCode int, diagnostic string) bool {
+	if exitCode != 1 {
+		return false
+	}
+	var stopping, terminated, wrapperExit bool
+	for _, line := range strings.Split(diagnostic, "\n") {
+		if strings.Contains(line, `level=info msg="stopping server"`) {
+			stopping = true
+		}
+		if stopping && line == "buildkitd: got SIGTERM/SIGINT, forcing shutdown" {
+			terminated = true
+		}
+		if terminated && line == "[rootlesskit:parent] error: child exited: exit status 1" {
+			wrapperExit = true
+		}
+	}
+	return stopping && terminated && wrapperExit
+}
+
+func TestExpectedBuildKitTermination(t *testing.T) {
+	const valid = "time=2026-12-19T00:00:00Z level=info msg=\"stopping server\"\n" +
+		"buildkitd: got SIGTERM/SIGINT, forcing shutdown\n" +
+		"[rootlesskit:parent] error: child exited: exit status 1\n"
+	for _, tc := range []struct {
+		name string
+		code int
+		log  string
+		want bool
+	}{
+		{"expected", 1, valid, true},
+		{"wrong exit", 2, valid, false},
+		{"unrelated failure", 1, "buildkitd: permission denied", false},
+		{"missing stopping", 1, strings.ReplaceAll(valid, "stopping server", "started server"), false},
+		{"missing wrapper", 1, strings.ReplaceAll(valid, "[rootlesskit:parent]", "[rootlesskit:child ]"), false},
+		{"missing termination", 1, strings.ReplaceAll(valid, "got SIGTERM/SIGINT, forcing shutdown", "unknown failure"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := expectedBuildKitTermination(tc.code, tc.log); got != tc.want {
+				t.Fatalf("accepted termination = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 type engineTestProcess struct {
-	name    string
-	command *exec.Cmd
-	done    chan struct{}
-	waitErr error
-	output  engineProcessOutput
-	stopped bool
+	name                      string
+	command                   *exec.Cmd
+	done                      chan struct{}
+	waitErr                   error
+	output                    engineProcessOutput
+	stopped                   bool
+	acceptBuildKitTermination bool
 }
 
 func startEngineTestProcess(t *testing.T, name, binary string, environment []string, args ...string) *engineTestProcess {
@@ -123,15 +177,21 @@ func (process *engineTestProcess) stop(t *testing.T) {
 		return
 	default:
 	}
-	if err := process.command.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
-		t.Errorf("signal %s: %v", process.name, err)
+	signalErr := process.command.Process.Signal(syscall.SIGTERM)
+	if signalErr != nil && !errors.Is(signalErr, os.ErrProcessDone) {
+		t.Errorf("signal %s: %v", process.name, signalErr)
 	}
 	timer := time.NewTimer(20 * time.Second)
 	defer timer.Stop()
 	select {
 	case <-process.done:
 		if process.waitErr != nil {
-			t.Errorf("%s did not exit cleanly: %v", process.name, process.waitErr)
+			var exitErr *exec.ExitError
+			if !process.acceptBuildKitTermination || signalErr != nil ||
+				!errors.As(process.waitErr, &exitErr) ||
+				!expectedBuildKitTermination(exitErr.ExitCode(), process.output.buildKitShutdownDiagnostic()) {
+				t.Errorf("%s did not exit cleanly: %v", process.name, process.waitErr)
+			}
 		}
 	case <-timer.C:
 		t.Errorf("%s exceeded graceful shutdown deadline", process.name)
@@ -454,6 +514,7 @@ func startEngineTestBuildKit(t *testing.T) (*engineTestProcess, string, string) 
 		// A successful RPC listing at least one worker is required. The
 		// daemon is launched under RootlessKit with sandboxing enabled.
 		if err == nil && len(strings.Split(strings.TrimSpace(string(output)), "\n")) >= 2 {
+			process.acceptBuildKitTermination = true
 			return process, address, buildctl
 		}
 		select {
@@ -568,7 +629,9 @@ func TestEngineMultiProcessBuildIntegration(t *testing.T) {
 	if _, err := io.Copy(hash, file); err != nil || hex.EncodeToString(hash.Sum(nil)) != digest {
 		t.Fatal("stored archive bytes do not match the API artifact digest")
 	}
+	t.Log("verified API-created build and stored OCI artifact SHA-256")
 	engine.worker.stop(t)
 	engine.ingress.stop(t)
 	engine.control.stop(t)
+	buildkit.stop(t)
 }
