@@ -228,6 +228,11 @@ func runOperationWorkerProcess(pool *pgxpool.Pool) error {
 		return fmt.Errorf("configure worker ID: %w", err)
 	}
 
+	gitCA, err := loadOperationWorkerGitCA(os.Getenv("NEXVARIN_GIT_CA_FILE"))
+	if err != nil {
+		return fmt.Errorf("configure Git CA: %w", err)
+	}
+
 	buildctlPath := strings.TrimSpace(
 		os.Getenv("NEXVARIN_BUILDKIT_PATH"),
 	)
@@ -283,15 +288,17 @@ func runOperationWorkerProcess(pool *pgxpool.Pool) error {
 		BuildkitAddress:   buildkitAddress,
 		ArtifactDirectory: artifactDirectory,
 		BuildTimeout:      operationWorkerBuildTimeout,
+		GitCA:             gitCA,
 	}
 
+	deployRuntime := operationWorkerDeployPodmanRuntime{
+		PodmanPath:     resolvedPodman,
+		CommandTimeout: operationWorkerDeployPodmanCommandTimeout,
+	}
 	deployExecutor := operationWorkerDeployExecutor{
 		Pool:              pool,
 		ArtifactDirectory: artifactDirectory,
-		Runtime: operationWorkerDeployPodmanRuntime{
-			PodmanPath:     resolvedPodman,
-			CommandTimeout: operationWorkerDeployPodmanCommandTimeout,
-		},
+		Runtime:           deployRuntime,
 	}
 
 	executor := newOperationExecutorMux(
@@ -302,9 +309,15 @@ func runOperationWorkerProcess(pool *pgxpool.Pool) error {
 	)
 
 	worker := operationWorkerRunner{
-		Pool:              pool,
-		WorkerID:          workerID,
-		Executor:          executor,
+		Pool:     pool,
+		WorkerID: workerID,
+		Executor: executor,
+		DeployReconciler: &operationWorkerDeployReconciler{
+			Pool:              pool,
+			ArtifactDirectory: artifactDirectory,
+			Runtime:           deployRuntime,
+		},
+		ArtifactDirectory: artifactDirectory,
 		LeaseDuration:     operationWorkerLeaseDuration,
 		HeartbeatInterval: operationWorkerHeartbeatInterval,
 		PollInterval:      operationWorkerPollInterval,

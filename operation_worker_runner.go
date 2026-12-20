@@ -18,6 +18,8 @@ type operationWorkerRunner struct {
 	Pool              *pgxpool.Pool
 	WorkerID          string
 	Executor          operationExecutor
+	ArtifactDirectory string
+	DeployReconciler  *operationWorkerDeployReconciler
 	LeaseDuration     time.Duration
 	HeartbeatInterval time.Duration
 	PollInterval      time.Duration
@@ -70,6 +72,22 @@ func (worker operationWorkerRunner) RunOnce(
 
 	if err := worker.validate(); err != nil {
 		return false, err
+	}
+
+	if err := worker.recoverExpiredLeases(ctx); err != nil {
+		return false, fmt.Errorf("recover expired operation leases: %w", err)
+	}
+
+	if worker.ArtifactDirectory != "" {
+		if err := worker.reconcileBuild(ctx); err != nil {
+			return false, fmt.Errorf("reconcile interrupted build: %w", err)
+		}
+	}
+
+	if worker.DeployReconciler != nil {
+		if err := worker.DeployReconciler.ReconcileOnce(ctx, worker.WorkerID); err != nil {
+			return false, fmt.Errorf("reconcile uncertain deployment: %w", err)
+		}
 	}
 
 	claimed, err := claimNextOperation(
@@ -328,4 +346,44 @@ func (worker operationWorkerRunner) markNeedsReconciliation(
 		errorCode,
 		errorSummary,
 	)
+}
+
+// An expired lease cannot establish whether an external action took effect.
+// Fence the stale owner and append history atomically. Bound each sweep so
+// ordinary queue work can progress even after a large outage.
+func (worker operationWorkerRunner) recoverExpiredLeases(ctx context.Context) error {
+	_, err := worker.Pool.Exec(ctx, `
+		WITH expired AS (
+			SELECT id, status
+			FROM operations
+			WHERE status IN ('running', 'cancel_requested')
+			  AND lease_expires_at <= statement_timestamp()
+			ORDER BY lease_expires_at, id
+			LIMIT $1
+			FOR UPDATE SKIP LOCKED
+		), recovered AS (
+			UPDATE operations AS o
+			SET status = 'needs_reconciliation',
+			    lease_owner = NULL, lease_expires_at = NULL,
+			    error_code = 'worker_lease_expired',
+			    error_summary = 'Worker lease expired with an unresolved outcome',
+			    updated_at = clock_timestamp()
+			FROM expired e
+			WHERE o.id = e.id AND o.status = e.status
+			  AND o.lease_expires_at <= statement_timestamp()
+			RETURNING o.project_id, o.id, e.status AS previous_status,
+			          o.attempt_count, o.max_attempts, o.error_code
+		)
+		INSERT INTO operation_events (
+			project_id, operation_id, event_type, from_status,
+			to_status, actor_subject, details
+		)
+		SELECT project_id, id, 'operation.needs_reconciliation', previous_status,
+		       'needs_reconciliation', $2, jsonb_build_object(
+		           'attemptCount', attempt_count, 'maxAttempts', max_attempts,
+		           'errorCode', error_code
+		       )
+		FROM recovered
+	`, operationClaimScanBatchSize, worker.WorkerID)
+	return err
 }

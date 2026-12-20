@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os/exec"
@@ -53,6 +54,7 @@ type operationWorkerDeployPodmanRuntime struct {
 
 type operationWorkerDeployPodmanContainer struct {
 	ID     string `json:"Id"`
+	Image  string `json:"Image"`
 	Config struct {
 		Labels map[string]string `json:"Labels"`
 	} `json:"Config"`
@@ -606,6 +608,7 @@ func (runtime operationWorkerDeployPodmanRuntime) readyResultForContainer(
 	}
 
 	if confirmedContainer.ID != container.ID ||
+		confirmedContainer.Image != container.Image ||
 		!runtime.containerMatches(confirmedContainer, request) ||
 		!confirmedContainer.State.Running {
 		return operationWorkerDeployRuntimeResult{},
@@ -840,6 +843,28 @@ func unknownPodmanDeployOutcome(reason string) error {
 	)
 }
 
+// Classify only engine-owned command names. Arguments may contain local
+// paths and workload identifiers and must never be included in logs.
+func operationWorkerPodmanCommandKind(arguments []string) string {
+	if len(arguments) == 0 {
+		return "other"
+	}
+	switch arguments[0] {
+	case "info", "load", "run", "start", "port":
+		return arguments[0]
+	case "container":
+		if len(arguments) > 1 {
+			switch arguments[1] {
+			case "exists":
+				return "container_exists"
+			case "inspect":
+				return "container_inspect"
+			}
+		}
+	}
+	return "other"
+}
+
 func (runtime operationWorkerDeployPodmanRuntime) runPodman(
 	ctx context.Context,
 	arguments ...string,
@@ -880,10 +905,22 @@ func (runtime operationWorkerDeployPodmanRuntime) runPodman(
 
 	command.Stdout = &output
 	command.Stderr = io.Discard
+	// A detached child retaining stdout must not keep the worker blocked
+	// after the Podman process exits. Incomplete output is uncertain.
+	command.WaitDelay = 5 * time.Second
+	kind := operationWorkerPodmanCommandKind(arguments)
+	logFailure := func(result string) {
+		slog.Warn("Podman command did not complete successfully", "command", kind, "result", result)
+	}
 
 	err := command.Run()
 
 	if commandContext.Err() != nil {
+		if errors.Is(commandContext.Err(), context.DeadlineExceeded) {
+			logFailure("deadline_exceeded")
+		} else {
+			logFailure("cancelled")
+		}
 		return output.data, -1, fmt.Errorf(
 			"%w: %v",
 			errOperationWorkerDeployPodmanCommandInterrupted,
@@ -894,12 +931,20 @@ func (runtime operationWorkerDeployPodmanRuntime) runPodman(
 	if err == nil {
 		return output.data, 0, nil
 	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		logFailure("output_wait_expired")
+		return output.data, -1, fmt.Errorf("%w: command output did not close", errOperationWorkerDeployPodmanCommandInterrupted)
+	}
 
 	var exitError *exec.ExitError
 	if errors.As(err, &exitError) {
+		if kind != "container_exists" || exitError.ExitCode() != 1 {
+			logFailure("nonzero_exit")
+		}
 		return output.data, exitError.ExitCode(), nil
 	}
 
+	logFailure("execution_error")
 	return output.data, -1, errors.New(
 		"could not start the Podman command",
 	)

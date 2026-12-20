@@ -18,7 +18,7 @@ NEXVARIN aims to reduce unnecessary dependence on external infrastructure platfo
 - **Control-plane foundation:** Implemented, with integration and acceptance work ongoing
 - **Database layer:** Initial schema and sequential SQL migrations implemented; local PostgreSQL setup and operational bootstrap remain in progress
 - **Build and runtime components:** BuildKit and rootless Podman installed and independently smoke-tested in the development environment
-- **Deployment and routing:** Deployment execution and durable route-management components implemented; complete end-to-end validation remains outstanding
+- **Deployment and routing:** Controlled HTTPS Git through BuildKit, Podman and Caddy demonstrated in disposable Linux CI
 - **Production readiness:** Not established
 
 NEXVARIN is under active development. Individual components and local smoke tests are not evidence that the complete engine is production-ready. The full API-to-build-to-deployment-to-preview-route lifecycle, operational supervision, and failure-recovery acceptance criteria must be demonstrated before the initial engine can be considered complete.
@@ -136,11 +136,11 @@ The initial scope is deliberately bounded. Public registration, arbitrary untrus
 | Build engine | BuildKit; installed and independently smoke-tested |
 | Build artifact | OCI-compatible archive; manual BuildKit-to-Podman transfer smoke-tested |
 | Initial runtime | Rootless Podman; independently smoke-tested |
-| Initial ingress | Caddy; integration and end-to-end acceptance outstanding |
+| Initial ingress | Caddy with verified loopback preview routing in CI |
 | Web console | Planned; not yet established as part of the initial engine |
 | Telemetry | OpenTelemetry remains a planned direction |
 
-The local BuildKit-to-Podman smoke test validates that the development environment can build, export, load, and run an OCI image. It does not yet prove that NEXVARIN's production execution path transfers and deploys the exact artifact produced by its own build operation.
+The disposable Linux acceptance workflow builds from a controlled HTTPS Git repository, verifies the archive digest, deploys through rootless Podman and serves the application through Caddy. See the [engine runbook](docs/operations/engine.md) for startup, supervision, recovery and remaining release checks.
 
 Technology choices may evolve where testing identifies a concrete compatibility, security, or operational reason to change them.
 
@@ -176,17 +176,11 @@ NEXVARIN aims to become an independently operated infrastructure ecosystem whose
 
 Progress will be judged by working capabilities, verified guarantees, operational evidence, and sustainable maintenance—not simply by the number of systems or features created.
 
-## Current Priorities
+## Operational acceptance and Console preparation
 
-1. Complete the PostgreSQL operational setup and establish a safe, repeatable database bootstrap and migration procedure.
-2. Prove the complete BuildKit-produced OCI artifact handoff into the NEXVARIN deployment executor and rootless Podman runtime.
-3. Implement and validate a controlled HTTPS Git source fixture and immutable source checkout path.
-4. Build the executable multi-process integration harness for independently running API, worker, and ingress processes.
-5. Verify preview-route creation, Caddy reconciliation, and an actual request through the preview hostname to the deployed application.
-6. Complete failure, restart, recovery, shutdown, and cleanup acceptance tests.
-7. Establish repeatable operational procedures before expanding the engine's scope.
+The [acceptance matrix](docs/testing/multiprocess-integration-contract.md) covers the controlled lifecycle. Check both workflows on the candidate revision. The [runbook](docs/operations/engine.md) separates these tests from persistent-host validation. Record supervised restart, reboot, storage integrity and backup restoration before operational sign-off.
 
-The initial engine scope remains the priority until its acceptance criteria are demonstrated.
+The [Console integration notes](docs/console/engine-handoff.md) map the available control API and remaining interface decisions.
 
 ## Licensing and Contributions
 

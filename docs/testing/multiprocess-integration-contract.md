@@ -158,7 +158,9 @@ The configuration must not:
 - Disable TLS verification.
 - Apply the test CA to unrelated processes.
 
-The exact configuration interface and validation rules must be inspected and approved before implementation.
+The worker-only configuration is `NEXVARIN_GIT_CA_FILE`. Leave it unset to retain Git's normal TLS trust. When set, it must be an absolute path to a readable regular PEM file (not a final-component symlink), at most 1 MiB, without group or other write permission. The operator must protect the file and its parent directories. It must contain only CA certificates; private keys and non-CA certificates are not accepted.
+
+The worker validates and snapshots the certificates at startup. It creates a mode-0600 temporary copy outside the source checkout for each fetch, passes it through command-scoped `http.sslCAInfo` with `http.sslVerify=true`, and removes it after fetch. The copy is not added to Git's persistent configuration or the application build context. Do not set this option for the API or ingress process. A trust change requires restarting the worker. The fixture must still prove real TLS validation and immutable Git retrieval; unit tests alone do not establish that acceptance.
 
 ### 5.4 Repository contents
 
@@ -188,7 +190,9 @@ It must:
 - Use the temporary test certificate.
 - Produce bounded diagnostic logs.
 
-The specific server and CGI implementation remain open until its operational and security requirements are verified.
+The initial fixture implementation uses a test-owned Go TLS HTTP server and Git's standard `http-backend` CGI handler. The server binds to IPv4 loopback on port 443 and permits only the fixed repository's read-only smart HTTP advertisement and upload-pack requests. It denies repository browsing, alternate repositories and receive-pack. The fixture produces a static Go application and scratch-based Dockerfile without fetching an application base image.
+
+The dedicated CI test compiles the test executable, verifies the reserved hostname is not already configured, temporarily maps it to 127.0.0.1, and grants only that test executable `CAP_NET_BIND_SERVICE`. It runs as the normal CI user and cleans up the mapping and binary. The regular test suite does not start the fixture unless `NEXVARIN_HTTPS_GIT_INTEGRATION=1` is explicitly set. The integration test verifies TLS rejection without the fixture CA and real immutable checkout with it. Full API/worker/BuildKit/Podman/ingress acceptance remains separate.
 
 Binding to port 443 must be tested with the narrowest required capability. Do not run the complete test suite as root merely to make the fixture work.
 
@@ -441,6 +445,22 @@ Their readiness must be established through actual behavior and the end-to-end a
 
 Readiness checks must use observable behavior rather than fixed sleeps. Timeouts must produce bounded diagnostics.
 
+### Executable integration gates
+
+The initial orchestrator implementation in `engine_multiprocess_integration_test.go` supervises separately compiled engine processes, uses bounded process diagnostics and verifies graceful termination. It rejects a disposable test database containing preexisting operations, deployments or routes, supplies separate process environments, and uses the existing pinned Caddy fixture. The normal CI process-supervision gate starts API and ingress, proves real HTTP liveness/database readiness, exercises unauthorized and authenticated API requests, and stops the processes using SIGTERM. Ingress liveness alone is not route readiness.
+
+The separate, opt-in `TestEngineMultiProcessBuildIntegration` adds the real controlled HTTPS fixture, launches isolated rootless BuildKit via RootlessKit, waits for an actual BuildKit worker, starts API/worker/ingress, and submits an authenticated immutable build through HTTP. It verifies idempotency, operation completion, artifact discovery through HTTP and the SHA-256 digest of the stored OCI archive. It seeds only the project and repository; no operation or artifact is directly manufactured.
+
+The build gate requires `NEXVARIN_ENGINE_BUILD_INTEGRATION=1`, the controlled HTTPS fixture environment, the compiled engine path in `NEXVARIN_ENGINE_TEST_BINARY`, `TEST_DATABASE_URL`, `CADDY_TEST_BINARY`, and absolute executable paths in `NEXVARIN_TEST_ROOTLESSKIT`, `NEXVARIN_TEST_BUILDKITD`, `NEXVARIN_TEST_BUILDCTL` and `NEXVARIN_PODMAN_PATH`. The runner must provide the required rootless user namespaces and slirp4netns. BuildKit is launched without the no-process-sandbox option. The dedicated `engine-build.yml` CI workflow provisions BuildKit v0.35.2 and RootlessKit v3.3.0 using pinned SHA-256 archive digests from official release asset metadata; Caddy v2.11.9 is verified using its signed checksum manifest. It applies the migrations to a disposable PostgreSQL service, grants only the fixture test executable the low-port binding capability, checks rootless Podman, enables the opt-in test, requires an explicit PASS result, and cleans up runner-owned configuration. The build-only acceptance test passed in dedicated GitHub Actions run 7. The workflow now separately gates real API-driven deployment of the verified OCI archive, then preview activation and live HTTP proxy verification. The deployment and preview gates passed in run 15. Run 16 added graceful worker and ingress restarts. Run 18 exercised an admin HTTP 503, a lost mutation acknowledgement and an ingress crash. The fixture uses private VFS storage and explicit HTTP Host headers on loopback. See the [engine runbook](../operations/engine.md) for operating limits and recovery steps.
+
+The API recovery gate routes child database connections through a private loopback TCP relay. Supply a PostgreSQL URL with an explicit 127.0.0.1 host and port. The fixture pool retains its direct connection. The relay closes existing connections and rejects new ones while the test checks readiness, write rejection and process exits. The test then restores connectivity, supervises worker and ingress restarts, and runs the API restart and replay checks.
+
+The deployment gate also interrupts two separate operations immediately before and after a detached Podman run. The wrapper waits for the real command to succeed in the second case. The replacement worker waits for real lease expiry. Both operations enter reconciliation with one attempt. The absent instance remains unpublished. The healthy instance must retain its original container ID and serve its preview through Caddy after verified adoption. The harness inspects the isolated runtime before and after recovery and replays each original idempotency key.
+
+The preview gate interposes a Unix socket on the ingress admin path only. It withholds the first successful mutation response until the controller is killed. The replacement must discover the existing route after lease expiry, without a second write. The harness independently checks live configuration, hostname isolation and the durable route identity.
+
+The build-only gate injects a database error when the running worker attempts to promote its published archive. Recovery must verify the original archive, preserve one execution attempt and produce one audited recovery event. The deployment and preview gates independently exercise normal registration.
+
 ## 9. End-to-End Acceptance
 
 ### 9.1 API acceptance
@@ -644,7 +664,7 @@ The following are prohibited:
 - Reusing production credentials or certificates.
 - Treating the disposable CI runner's security configuration as a production deployment recommendation.
 
-The existing RootlessKit-specific AppArmor exception is limited to the disposable CI feasibility environment. Its `unconfined` profile semantics must not be represented as a restrictive sandbox.
+The existing RootlessKit-specific AppArmor exception is limited to disposable GitHub-hosted Linux CI. The separate build acceptance workflow proposes the same narrowly scoped user-namespace allowance for a dedicated root-owned executable at `/usr/local/libexec/nexvarin-ci-engine/rootlesskit`. It checks that Ubuntu's system-wide user namespace restriction remains enabled, refuses preexisting profile or executable paths, and removes its own profile and executable during unconditional cleanup. Its `unconfined` profile semantics must not be represented as a restrictive sandbox. This extension requires review before merging the draft PR; it is not a production configuration or a permission to disable AppArmor globally.
 
 Any changes to test-runner security policy must be documented and reviewed independently.
 
