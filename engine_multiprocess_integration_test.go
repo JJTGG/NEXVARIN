@@ -771,11 +771,22 @@ func runEngineMultiProcessBuild(t *testing.T, deploy, preview, recoverAPI bool) 
 		engine.control.assertAlive(t)
 		engine.ingress.assertAlive(t)
 		buildkit.assertAlive(t)
+		var gate *engineCaddyGate
+		if preview {
+			gate = startEngineCaddyGate(t, engine.caddy.socketPath)
+			for i, entry := range engine.ingressEnvironment {
+				if strings.HasPrefix(entry, "NEXVARIN_CADDY_ADMIN_SOCKET=") {
+					engine.ingressEnvironment[i] = "NEXVARIN_CADDY_ADMIN_SOCKET=" + gate.socket
+				}
+			}
+			restartEngineTestProcess(t, &engine.ingress, binary, engine.ingressEnvironment, "deployment route ingress controller starting")
+		}
 		deploymentID, upstream := verifyEngineArtifactDeployment(t, fixture, engine, buildkit, podman, podmanEnv, artifact)
 		if preview {
+			originalID := gate.interruptIngress(t, fixture, &engine, binary, deploymentID)
 			routeID := verifyEnginePreviewRoute(t, fixture, engine, buildkit, deploymentID, upstream)
 			restartEngineTestProcess(t, &engine.ingress, binary, engine.ingressEnvironment, "deployment route ingress controller starting")
-			if recoveredID := verifyEnginePreviewRoute(t, fixture, engine, buildkit, deploymentID, upstream); recoveredID != routeID {
+			if recoveredID := verifyEnginePreviewRoute(t, fixture, engine, buildkit, deploymentID, upstream); recoveredID != routeID || routeID != originalID || gate.writes.Load() != 1 {
 				t.Fatal("ingress restart changed durable route identity")
 			}
 			t.Log("verified preview route identity and HTTP service after ingress restart")
@@ -1215,7 +1226,7 @@ func verifyEngineArtifactDeployment(t *testing.T, fixture *operationStoreTestFix
 
 func verifyEnginePreviewRoute(t *testing.T, fixture *operationStoreTestFixture, engine engineTestOrchestrator, buildkit *engineTestProcess, deploymentID, upstream string) string {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), deploymentRouteReconcileLeaseDuration+45*time.Second)
 	defer cancel()
 	hostname := "d-" + strings.ReplaceAll(deploymentID, "-", "") + ".preview.example.test"
 	var routeID, routeHostname, desired, observed, previewAddress, lastError string
