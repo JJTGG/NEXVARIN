@@ -495,3 +495,60 @@ func installReconciliationHistoryFailureTrigger(
 		t.Fatalf("create reconciliation failure trigger: %v", err)
 	}
 }
+
+func TestExpiredWorkerRecoveryIntegration(t *testing.T) {
+	for _, state := range []string{"running", "cancel_requested"} {
+		t.Run(state, func(t *testing.T) {
+			fixture, claimed := createAndClaimOperationForOutcomeTest(t, 0)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			worker := operationWorkerRunner{Pool: fixture.pool, WorkerID: "replacement"}
+			id := claimed.Operation.ID
+			if err := worker.recoverExpiredLeases(ctx); err != nil {
+				t.Fatal(err)
+			}
+			tag, err := fixture.pool.Exec(ctx, `
+				UPDATE operations SET status=$3, lease_expires_at=clock_timestamp()-interval '1 second'
+				WHERE id=$1::uuid AND lease_owner=$2 AND status='running'
+			`, id, claimed.LeaseOwner, state)
+			if err != nil || tag.RowsAffected() != 1 {
+				t.Fatal("live operation was not preserved")
+			}
+			for i := 0; i < 2; i++ {
+				if err := worker.recoverExpiredLeases(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var count int
+			err = fixture.pool.QueryRow(ctx, `
+				SELECT count(*) FROM operations o JOIN operation_events e ON e.operation_id=o.id
+				WHERE o.id=$1::uuid AND o.status='needs_reconciliation'
+				  AND o.lease_owner IS NULL AND o.lease_expires_at IS NULL AND o.finished_at IS NULL
+				  AND o.attempt_count=$2 AND o.error_code='worker_lease_expired'
+				  AND e.from_status=$3 AND e.to_status=o.status AND e.actor_subject='replacement'
+				  AND e.event_type='operation.needs_reconciliation'
+			`, id, claimed.Operation.AttemptCount, state).Scan(&count)
+			if err != nil || count != 1 {
+				t.Fatal("expected one audited transition without replay or completion")
+			}
+		})
+	}
+}
+
+func TestExpiredWorkerRecoveryIntegrationHistoryRollback(t *testing.T) {
+	fixture, claimed := createAndClaimOperationForOutcomeTest(t, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	installReconciliationHistoryFailureTrigger(t, fixture)
+	if _, err := fixture.pool.Exec(ctx, "UPDATE operations SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1::uuid", claimed.Operation.ID); err != nil {
+		t.Fatal(err)
+	}
+	worker := operationWorkerRunner{Pool: fixture.pool, WorkerID: "replacement"}
+	if err := worker.recoverExpiredLeases(ctx); err == nil {
+		t.Fatal("expected history write failure")
+	}
+	var owner string
+	if err := fixture.pool.QueryRow(ctx, "SELECT lease_owner FROM operations WHERE id=$1::uuid AND status='running'", claimed.Operation.ID).Scan(&owner); err != nil || owner != claimed.LeaseOwner {
+		t.Fatal("failed history insert did not roll back recovery")
+	}
+}
