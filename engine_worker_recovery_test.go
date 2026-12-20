@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -36,6 +37,7 @@ func verifyWorkerCrashRecovery(t *testing.T, fixture *operationStoreTestFixture,
 		t.Fatal(err)
 	}
 	ids := make(map[string]string)
+	var originalInstance string
 	for _, phase := range []string{"before", "after"} {
 		root := t.TempDir()
 		wrapper := filepath.Join(root, "podman")
@@ -90,8 +92,33 @@ func verifyWorkerCrashRecovery(t *testing.T, fixture *operationStoreTestFixture,
 			}
 		}
 		assertCrashInventory(t, ctx, fixture, podman, storage, op.ID, phase, "running")
+		if phase == "after" {
+			originalInstance, status, err = engineTestPodmanCommand(ctx, podman, storage, "ps", "--all", "--no-trunc", "--filter", "label="+operationWorkerDeployPodmanOperationLabel+"="+op.ID, "--format", "{{.ID}}")
+			if err != nil || status != 0 || originalInstance == "" {
+				t.Fatal("could not record original runtime instance")
+			}
+		}
 	}
-	engine.worker = startEngineTestProcess(t, "worker", binary, env)
+	// The replacement worker is denied any mutating Podman command. An
+	// adoption must succeed exclusively through runtime observation.
+	root := t.TempDir()
+	wrapper := filepath.Join(root, "podman")
+	if err := os.WriteFile(wrapper, []byte(`#!/bin/sh
+case "$1" in
+  info|container|port) exec "$NX_REAL_PODMAN" "$@" ;;
+  *) touch "$NX_GATE/mutation"; exit 1 ;;
+esac
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	recoveryEnv := append([]string(nil), env...)
+	for i, entry := range recoveryEnv {
+		if strings.HasPrefix(entry, "NEXVARIN_PODMAN_PATH=") {
+			recoveryEnv[i] = "NEXVARIN_PODMAN_PATH=" + wrapper
+		}
+	}
+	recoveryEnv = append(recoveryEnv, "NX_GATE="+root, "NX_REAL_PODMAN="+podman)
+	engine.worker = startEngineTestProcess(t, "worker", binary, recoveryEnv)
 	engine.worker.waitForStartup(t, ctx, "operation worker starting")
 	for phase, id := range ids {
 		for {
@@ -101,15 +128,18 @@ func verifyWorkerCrashRecovery(t *testing.T, fixture *operationStoreTestFixture,
 			if err != nil || status != http.StatusOK || json.Unmarshal(data, &op) != nil || op.ID != id || op.AttemptCount != 1 {
 				t.Fatal("crash recovery changed operation identity or attempt count")
 			}
-			if op.Status == operationStatusNeedsReconciliation && op.ErrorCode != nil && *op.ErrorCode == "worker_lease_expired" {
+			if phase == "before" && op.Status == operationStatusNeedsReconciliation && op.ErrorCode != nil && *op.ErrorCode == "worker_lease_expired" {
 				break
 			}
-			if op.Status != operationStatusRunning {
+			if phase == "after" && op.Status == operationStatusSucceeded && op.ErrorCode == nil && op.FinishedAt != nil {
+				break
+			}
+			if op.Status != operationStatusRunning && op.Status != operationStatusNeedsReconciliation {
 				t.Fatal("unexpected operation outcome during lease expiry")
 			}
 			select {
 			case <-ctx.Done():
-				t.Fatal("expired operation was not fenced")
+				t.Fatalf("interrupted operation did not reach expected %s-run outcome", phase)
 			case <-time.After(time.Second):
 			}
 		}
@@ -118,8 +148,75 @@ func verifyWorkerCrashRecovery(t *testing.T, fixture *operationStoreTestFixture,
 		if err != nil || status != http.StatusOK || headers.Get("Idempotency-Replayed") != "true" || json.Unmarshal(data, &replay) != nil || replay.ID != id {
 			t.Fatal("crash fixture replay created a new operation")
 		}
-		assertCrashInventory(t, ctx, fixture, podman, storage, id, phase, "needs_reconciliation")
+		if phase == "before" {
+			assertCrashInventory(t, ctx, fixture, podman, storage, id, phase, "needs_reconciliation")
+			continue
+		}
+		var deploymentID, instance, upstream string
+		if err := fixture.pool.QueryRow(ctx, `
+			SELECT d.id::text, d.runtime_instance_ref, d.upstream_address
+			FROM deployments d JOIN operations o ON d.last_operation_id=o.id
+			WHERE o.id=$1::uuid AND o.status='succeeded' AND o.attempt_count=1
+			  AND d.artifact_id=$2::uuid AND d.observed_state='ready'
+			  AND o.lease_owner IS NULL AND o.lease_expires_at IS NULL
+		`, id, artifact.ID).Scan(&deploymentID, &instance, &upstream); err != nil || instance != originalInstance || !validOperationWorkerDeployUpstreamAddress(upstream) {
+			t.Fatal("reconciliation did not adopt the original verified instance")
+		}
+		var events int
+		if err := fixture.pool.QueryRow(ctx, `
+			SELECT count(*) FROM operation_events
+			WHERE operation_id=$1::uuid AND event_type='operation.succeeded'
+			  AND from_status='needs_reconciliation' AND to_status='succeeded'
+			  AND details->>'reconciled'='true'
+		`, id).Scan(&events); err != nil || events != 1 {
+			t.Fatal("missing unique adoption history event")
+		}
+		names, code, err := engineTestPodmanCommand(ctx, podman, storage, "ps", "--all", "--filter", "label="+operationWorkerDeployPodmanOperationLabel+"="+id, "--format", "{{.Names}}")
+		if err != nil || code != 0 || names != operationWorkerDeployPodmanContainerName(deploymentID) {
+			t.Fatal("reconciliation changed runtime inventory")
+		}
+		hostname := "d-" + strings.ReplaceAll(deploymentID, "-", "") + ".preview.example.test"
+		for {
+			var active bool
+			err := fixture.pool.QueryRow(ctx, `
+				SELECT EXISTS (
+				    SELECT 1 FROM deployment_routes r JOIN deployments d ON r.deployment_id=d.id
+				    WHERE d.id=$1::uuid AND d.preview_address=$2 AND r.hostname=$2
+				      AND r.observed_state='active' AND r.observed_generation=r.desired_generation
+				)
+			`, deploymentID, hostname).Scan(&active)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if active {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("adopted deployment preview did not converge")
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+engine.caddy.listenAddress+"/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Host = hostname
+		client := &http.Client{Timeout: 5 * time.Second}
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		content, err := io.ReadAll(io.LimitReader(response.Body, 1024))
+		response.Body.Close()
+		if err != nil || response.StatusCode != http.StatusOK || string(content) != controlledGitFixtureResponse {
+			t.Fatal("adopted deployment did not serve its preview")
+		}
 	}
+	if _, err := os.Stat(filepath.Join(root, "mutation")); !os.IsNotExist(err) {
+		t.Fatal("replacement worker attempted a mutating Podman command")
+	}
+	t.Log("verified automatic adoption after real Podman run; absent instance stayed unresolved without replay")
 }
 
 func assertCrashInventory(t *testing.T, ctx context.Context, fixture *operationStoreTestFixture, podman string, storage []string, id, phase, state string) {

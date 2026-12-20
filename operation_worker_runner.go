@@ -18,6 +18,7 @@ type operationWorkerRunner struct {
 	Pool              *pgxpool.Pool
 	WorkerID          string
 	Executor          operationExecutor
+	DeployReconciler  *operationWorkerDeployReconciler
 	LeaseDuration     time.Duration
 	HeartbeatInterval time.Duration
 	PollInterval      time.Duration
@@ -74,6 +75,12 @@ func (worker operationWorkerRunner) RunOnce(
 
 	if err := worker.recoverExpiredLeases(ctx); err != nil {
 		return false, fmt.Errorf("recover expired operation leases: %w", err)
+	}
+
+	if worker.DeployReconciler != nil {
+		if err := worker.DeployReconciler.ReconcileOnce(ctx, worker.WorkerID); err != nil {
+			return false, fmt.Errorf("reconcile uncertain deployment: %w", err)
+		}
 	}
 
 	claimed, err := claimNextOperation(

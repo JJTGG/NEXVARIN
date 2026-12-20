@@ -291,13 +291,14 @@ func runOperationWorkerProcess(pool *pgxpool.Pool) error {
 		GitCA:             gitCA,
 	}
 
+	deployRuntime := operationWorkerDeployPodmanRuntime{
+		PodmanPath:     resolvedPodman,
+		CommandTimeout: operationWorkerDeployPodmanCommandTimeout,
+	}
 	deployExecutor := operationWorkerDeployExecutor{
 		Pool:              pool,
 		ArtifactDirectory: artifactDirectory,
-		Runtime: operationWorkerDeployPodmanRuntime{
-			PodmanPath:     resolvedPodman,
-			CommandTimeout: operationWorkerDeployPodmanCommandTimeout,
-		},
+		Runtime:           deployRuntime,
 	}
 
 	executor := newOperationExecutorMux(
@@ -311,6 +312,11 @@ func runOperationWorkerProcess(pool *pgxpool.Pool) error {
 		Pool:              pool,
 		WorkerID:          workerID,
 		Executor:          executor,
+		DeployReconciler:  &operationWorkerDeployReconciler{
+			Pool:              pool,
+			ArtifactDirectory: artifactDirectory,
+			Runtime:           deployRuntime,
+		},
 		LeaseDuration:     operationWorkerLeaseDuration,
 		HeartbeatInterval: operationWorkerHeartbeatInterval,
 		PollInterval:      operationWorkerPollInterval,

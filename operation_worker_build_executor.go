@@ -42,6 +42,7 @@ type operationWorkerBuildExecutor struct {
 type operationWorkerOCIArchiveMetadata struct {
 	ArchiveDigest string
 	IndexDigest   string
+	ConfigDigest  string // Set only for a single-manifest archive.
 	Size          int64
 }
 
@@ -796,6 +797,7 @@ func inspectOperationWorkerOCIArchive(
 		)
 	}
 
+	var configDigest string
 	for _, descriptor := range indexDocument.Manifests {
 		manifestPath, err := validateOperationWorkerOCIArchiveDescriptor(
 			descriptor,
@@ -826,6 +828,10 @@ func inspectOperationWorkerOCIArchive(
 			return empty, errors.New(
 				"OCI image manifest has an unsupported schema or missing layers",
 			)
+		}
+
+		if len(indexDocument.Manifests) == 1 {
+			configDigest = manifestDocument.Config.Digest
 		}
 
 		referencedBlobs := make(
@@ -861,6 +867,7 @@ func inspectOperationWorkerOCIArchive(
 	return operationWorkerOCIArchiveMetadata{
 		ArchiveDigest: archiveDigest,
 		IndexDigest:   "sha256:" + hex.EncodeToString(indexHash[:]),
+		ConfigDigest:  configDigest,
 		Size:          info.Size(),
 	}, nil
 }

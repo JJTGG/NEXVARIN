@@ -54,6 +54,7 @@ type operationWorkerDeployPodmanRuntime struct {
 
 type operationWorkerDeployPodmanContainer struct {
 	ID     string `json:"Id"`
+	Image  string `json:"Image"`
 	Config struct {
 		Labels map[string]string `json:"Labels"`
 	} `json:"Config"`
@@ -607,6 +608,7 @@ func (runtime operationWorkerDeployPodmanRuntime) readyResultForContainer(
 	}
 
 	if confirmedContainer.ID != container.ID ||
+		confirmedContainer.Image != container.Image ||
 		!runtime.containerMatches(confirmedContainer, request) ||
 		!confirmedContainer.State.Running {
 		return operationWorkerDeployRuntimeResult{},

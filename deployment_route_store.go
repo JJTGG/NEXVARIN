@@ -125,6 +125,12 @@ func findNextDeploymentWithoutRoute(
 			  AND deployment.deleted_at IS NULL
 			  AND deployment.upstream_address IS NOT NULL
 			  AND NOT EXISTS (
+				  SELECT 1 FROM operations o
+				  WHERE o.id = deployment.last_operation_id
+				    AND o.operation_type = 'deploy'
+				    AND o.status <> 'succeeded'
+			  )
+			  AND NOT EXISTS (
 				  SELECT 1
 				  FROM deployment_routes AS route
 				  WHERE route.deployment_id = deployment.id

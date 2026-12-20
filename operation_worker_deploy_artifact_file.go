@@ -30,6 +30,14 @@ func verifyOperationWorkerDeployArtifactFile(
 	artifactDirectory string,
 	artifact operationWorkerDeployArtifact,
 ) (string, error) {
+	return verifyOperationWorkerDeployArtifactFileWithMetadata(artifactDirectory, artifact, nil)
+}
+
+func verifyOperationWorkerDeployArtifactFileWithMetadata(
+	artifactDirectory string,
+	artifact operationWorkerDeployArtifact,
+	verified *operationWorkerOCIArchiveMetadata,
+) (string, error) {
 	if strings.TrimSpace(artifactDirectory) == "" {
 		return "", errors.New(
 			"deployment artifact directory is required",
@@ -166,6 +174,10 @@ func verifyOperationWorkerDeployArtifactFile(
 	if actual.ArchiveDigest != artifact.ContentDigest ||
 		actual.IndexDigest != artifact.Metadata.OCIIndexDigest {
 		return "", errOperationWorkerDeployArtifactFileIntegrity
+	}
+
+	if verified != nil {
+		*verified = actual
 	}
 
 	return expectedPath, nil

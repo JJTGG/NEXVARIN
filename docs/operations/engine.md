@@ -1,6 +1,6 @@
 # Operating the initial engine on an isolated Linux host
 
-Use a dedicated test machine with trusted fixture code. Keep the API and preview listener on loopback. Public hosting, hostile multi-tenancy and unattended recovery of uncertain deployments remain outside the verified operating envelope.
+Use a dedicated test machine with trusted fixture code. Keep the API and preview listener on loopback. Public hosting, hostile multi-tenancy and automatic resolution of ambiguous or missing runtime instances remain outside the supported operating envelope.
 
 ## Prepare
 
@@ -36,7 +36,7 @@ Configure the host supervisor to restart failed processes with bounded backoff a
 
 - **PostgreSQL connectivity loss** — Stop writes. Check readiness and connectivity using the same service identity. Restore access, restart exited services and verify the original operation IDs and artifacts. Replay an identical request only with its original idempotency key.
 - **Worker loss** — A worker sweeps up to 32 expired leases per poll before claiming work. The default lease is two minutes. An expired running or cancellation request enters needs_reconciliation with an audit event. A pending deployment can already have a running container.
-- **Uncertain deployment** — Pause new attempts. Match the deployment and operation IDs to the Podman labels io.nexvarin.deployment-id and io.nexvarin.operation-id. Compare the archive digest, image identity, container ID, port binding, application response and actual Caddy route. Preserve evidence if any check disagrees. Do not force a terminal state, delete by name or retry under a fresh key. The sweep flags uncertainty only. Automatic adoption or removal of ambiguous containers remains unverified.
+- **Uncertain deployment** — Pause new attempts. Match the deployment and operation IDs to the Podman labels io.nexvarin.deployment-id and io.nexvarin.operation-id. Compare the archive digest, image identity, container ID, port binding, application response and actual Caddy route. Preserve evidence if any check disagrees. Do not force a terminal state, delete by name or retry under a fresh key. After fencing the expired lease, the worker inspects at most one due uncertain deploy operation per queue pass. A matching, running container with verified archive/config digest, preserved instance identity, loopback port and HTTP readiness can be adopted atomically with operation success and an audit event, without another attempt. Ingress discovers the ready deployment after success. Absent, stopped, conflicting or non-ready containers remain unresolved; inspections are scheduled again after one minute. Cancellation-related uncertainty and non-deploy operations require separate reconciliation. No automatic creation, restart, removal or blind retry is performed.
 - **Ingress loss** — Restore admin socket access. Allow the lease to expire and check the active route ID, hostname and upstream against the desired generation. Confirm unrelated hostnames cannot reach the application. Active routes become eligible for reinspection after five minutes. Recovery time also depends on controller load. Verify operator-owned routes independently after restoring Caddy.
 
 Use this read-only query for triage. It excludes credentials and lease tokens.

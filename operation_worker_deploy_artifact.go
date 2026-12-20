@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 var (
@@ -42,9 +41,13 @@ type operationWorkerDeployArtifact struct {
 //
 // This function does not start a container. Runtime execution will
 // be implemented separately.
+type operationWorkerDeployArtifactQueryer interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
 func loadOperationWorkerDeployArtifact(
 	ctx context.Context,
-	pool *pgxpool.Pool,
+	pool operationWorkerDeployArtifactQueryer,
 	task operationWorkerTask,
 ) (operationWorkerDeployArtifact, error) {
 	var empty operationWorkerDeployArtifact
@@ -117,6 +120,7 @@ func loadOperationWorkerDeployArtifact(
 		  AND repository_id = $3::uuid
 		  AND artifact_kind = 'oci_image'
 		  AND verification_status = 'verified'
+		FOR SHARE
 	`, artifactID, projectID, repositoryID).Scan(
 		&artifact.ID,
 		&artifact.ProjectID,
