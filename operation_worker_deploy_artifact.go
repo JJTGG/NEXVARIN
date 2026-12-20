@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 var (
@@ -46,6 +47,17 @@ type operationWorkerDeployArtifactQueryer interface {
 }
 
 func loadOperationWorkerDeployArtifact(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	task operationWorkerTask,
+) (operationWorkerDeployArtifact, error) {
+	if pool == nil {
+		return operationWorkerDeployArtifact{}, errors.New("deployment artifact database pool is required")
+	}
+	return loadOperationWorkerDeployArtifactFrom(ctx, pool, task)
+}
+
+func loadOperationWorkerDeployArtifactFrom(
 	ctx context.Context,
 	pool operationWorkerDeployArtifactQueryer,
 	task operationWorkerTask,

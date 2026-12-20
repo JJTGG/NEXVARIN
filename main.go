@@ -309,10 +309,10 @@ func runOperationWorkerProcess(pool *pgxpool.Pool) error {
 	)
 
 	worker := operationWorkerRunner{
-		Pool:              pool,
-		WorkerID:          workerID,
-		Executor:          executor,
-		DeployReconciler:  &operationWorkerDeployReconciler{
+		Pool:     pool,
+		WorkerID: workerID,
+		Executor: executor,
+		DeployReconciler: &operationWorkerDeployReconciler{
 			Pool:              pool,
 			ArtifactDirectory: artifactDirectory,
 			Runtime:           deployRuntime,

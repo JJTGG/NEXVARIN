@@ -133,7 +133,7 @@ func (reconciler operationWorkerDeployReconciler) ReconcileOnce(ctx context.Cont
 		},
 		Request: request,
 	}
-	artifact, err := loadOperationWorkerDeployArtifact(ctx, tx, task)
+	artifact, err := loadOperationWorkerDeployArtifactFrom(ctx, tx, task)
 	if errors.Is(err, errOperationWorkerDeployArtifactUnavailable) ||
 		errors.Is(err, errOperationWorkerDeployArtifactIntegrity) {
 		return unresolved()
