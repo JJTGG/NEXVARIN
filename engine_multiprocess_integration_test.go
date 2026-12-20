@@ -87,6 +87,7 @@ func (output *engineProcessOutput) engineFailureKind() string {
 			"could not parse DATABASE_URL;",
 			"could not configure the database connection pool",
 			"run operation worker:",
+			"run deployment route ingress controller:",
 		} {
 			if strings.HasPrefix(entry.Error, prefix) {
 				return prefix
@@ -674,6 +675,10 @@ func runEngineMultiProcessBuild(t *testing.T, deploy, preview, recoverAPI bool) 
 		podmanEnv = isolatedEnginePodmanEnvironment(t, podman)
 		baseEnv = append([]string(nil), podmanEnv...)
 	}
+	var databaseGate *engineDatabaseGate
+	if recoverAPI {
+		databaseGate = startEngineDatabaseGate(t)
+	}
 	workerEnv := append(baseEnv,
 		"NEXVARIN_PROCESS=worker",
 		"DATABASE_URL="+os.Getenv("TEST_DATABASE_URL"),
@@ -764,6 +769,7 @@ func runEngineMultiProcessBuild(t *testing.T, deploy, preview, recoverAPI bool) 
 	}
 	t.Log("verified API-created build and stored OCI artifact SHA-256")
 	if recoverAPI {
+		databaseGate.verifyOutage(t, fixture, &engine, binary, workerEnv, path, body, operation.ID)
 		verifyEngineAPIRestart(t, fixture, &engine, buildkit, binary, path, body, operation.ID, artifact)
 	}
 	if deploy {
