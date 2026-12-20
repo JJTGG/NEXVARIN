@@ -18,6 +18,7 @@ type operationWorkerRunner struct {
 	Pool              *pgxpool.Pool
 	WorkerID          string
 	Executor          operationExecutor
+	ArtifactDirectory string
 	DeployReconciler  *operationWorkerDeployReconciler
 	LeaseDuration     time.Duration
 	HeartbeatInterval time.Duration
@@ -75,6 +76,12 @@ func (worker operationWorkerRunner) RunOnce(
 
 	if err := worker.recoverExpiredLeases(ctx); err != nil {
 		return false, fmt.Errorf("recover expired operation leases: %w", err)
+	}
+
+	if worker.ArtifactDirectory != "" {
+		if err := worker.reconcileBuild(ctx); err != nil {
+			return false, fmt.Errorf("reconcile interrupted build: %w", err)
+		}
 	}
 
 	if worker.DeployReconciler != nil {

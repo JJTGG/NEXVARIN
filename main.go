@@ -317,6 +317,7 @@ func runOperationWorkerProcess(pool *pgxpool.Pool) error {
 			ArtifactDirectory: artifactDirectory,
 			Runtime:           deployRuntime,
 		},
+		ArtifactDirectory: artifactDirectory,
 		LeaseDuration:     operationWorkerLeaseDuration,
 		HeartbeatInterval: operationWorkerHeartbeatInterval,
 		PollInterval:      operationWorkerPollInterval,

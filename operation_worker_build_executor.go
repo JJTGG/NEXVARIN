@@ -307,20 +307,13 @@ func (executor operationWorkerBuildExecutor) Execute(
 		)
 	}
 
-	artifactReference, err := publishOperationWorkerArtifact(
-		artifactDirectory,
-		stagingPath,
-		archiveMetadata.ArchiveDigest,
-	)
-	if err != nil {
+	if err := checkout.Cleanup(); err != nil {
 		return reconciliationBuildResult(
-			"artifact_publish_uncertain",
-			"The worker could not establish the final state of the content-addressed artifact.",
+			"source_cleanup_uncertain",
+			"BuildKit completed, but cleanup of the temporary source checkout could not be confirmed.",
 		)
 	}
-
-	// Publication moved or deduplicated the staging file.
-	stagingPath = ""
+	checkoutCleaned = true
 
 	metadata, err := json.Marshal(operationWorkerBuildArtifactMetadata{
 		Format:             "oci-archive-tar",
@@ -335,68 +328,62 @@ func (executor operationWorkerBuildExecutor) Execute(
 	if err != nil {
 		return reconciliationBuildResult(
 			"artifact_metadata_failed",
-			"The artifact was published but its metadata could not be prepared.",
+			"The build completed but its metadata could not be prepared.",
 		)
 	}
 
+	// Persist the expected identity before the filesystem publication.
+	// A pending row is invisible to artifact listing and deployment.
+	op := task.Claimed.Operation
+	expected := filepath.Join(artifactDirectory, "sha256", strings.TrimPrefix(archiveMetadata.ArchiveDigest, "sha256:")+".oci.tar")
 	var artifactID string
-
 	err = executor.Pool.QueryRow(ctx, `
-		INSERT INTO artifacts (
-			project_id,
-			repository_id,
-			build_operation_id,
-			source_revision,
-			artifact_kind,
-			artifact_reference,
-			content_digest,
-			verification_status,
-			verified_at,
-			metadata
+		WITH owned AS (
+			SELECT id, project_id, repository_id, source_revision FROM operations
+			WHERE id=$1::uuid AND project_id=$2::uuid AND repository_id=$3::uuid
+			  AND status='running' AND operation_type='build' AND source_revision=$4
+			  AND lease_owner=$5 AND lease_expires_at>clock_timestamp()
+			FOR UPDATE
 		)
-		VALUES (
-			$1::uuid,
-			$2::uuid,
-			$3::uuid,
-			$4,
-			'oci_image',
-			$5,
-			$6,
-			'verified',
-			now(),
-			$7::jsonb
-		)
-		ON CONFLICT (build_operation_id, content_digest)
-		DO UPDATE SET
-			artifact_reference = EXCLUDED.artifact_reference,
-			verification_status = 'verified',
-			verified_at = now(),
-			metadata = EXCLUDED.metadata
+		INSERT INTO artifacts (project_id, repository_id, build_operation_id, source_revision,
+		                       artifact_reference, content_digest, metadata)
+		SELECT project_id, repository_id, id, source_revision, $6, $7, $8::jsonb FROM owned
+		WHERE NOT EXISTS (SELECT 1 FROM artifacts WHERE build_operation_id=$1::uuid)
 		RETURNING id::text
-	`,
-		task.Claimed.Operation.ProjectID,
-		task.Claimed.Operation.RepositoryID,
-		task.Claimed.Operation.ID,
-		revision,
-		artifactReference,
+	`, op.ID, op.ProjectID, op.RepositoryID, revision, task.Claimed.LeaseOwner, expected,
+		archiveMetadata.ArchiveDigest, string(metadata)).Scan(&artifactID)
+	if err != nil {
+		return reconciliationBuildResult("artifact_registration_uncertain", "Could not confirm the pending artifact record.")
+	}
+
+	artifactReference, err := publishOperationWorkerArtifact(
+		artifactDirectory,
+		stagingPath,
 		archiveMetadata.ArchiveDigest,
-		string(metadata),
-	).Scan(&artifactID)
-
-	if err != nil || artifactID == "" {
+	)
+	if err != nil || artifactReference != expected {
 		return reconciliationBuildResult(
-			"artifact_registration_uncertain",
-			"The artifact was published but database registration could not be confirmed.",
+			"artifact_publish_uncertain",
+			"The worker could not establish the final state of the content-addressed artifact.",
 		)
 	}
 
-	if err := checkout.Cleanup(); err != nil {
-		return reconciliationBuildResult(
-			"source_cleanup_uncertain",
-			"The artifact was registered, but cleanup of the temporary source checkout could not be confirmed.",
+	// Publication moved or deduplicated the staging file.
+	stagingPath = ""
+
+	tag, err := executor.Pool.Exec(ctx, `
+		WITH owned AS (
+			SELECT id FROM operations WHERE id=$1::uuid AND status='running'
+			  AND lease_owner=$2 AND lease_expires_at>clock_timestamp() FOR UPDATE
 		)
+		UPDATE artifacts SET verification_status='verified', verified_at=clock_timestamp()
+		FROM owned WHERE artifacts.id=$3::uuid AND build_operation_id=owned.id
+		  AND verification_status='pending' AND content_digest=$4 AND artifact_reference=$5
+		  AND metadata=$6::jsonb
+	`, op.ID, task.Claimed.LeaseOwner, artifactID, archiveMetadata.ArchiveDigest, expected, string(metadata))
+	if err != nil || tag.RowsAffected() != 1 {
+		return reconciliationBuildResult("artifact_registration_uncertain", "Could not confirm artifact verification.")
 	}
-	checkoutCleaned = true
 
 	return operationExecutionResult{
 		Disposition: operationExecutionSucceeded,
@@ -953,6 +940,9 @@ func publishOperationWorkerArtifact(
 		hexDigest+".oci.tar",
 	)
 
+	if info, err := os.Lstat(finalPath); err == nil && (!info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0) {
+		return "", errors.New("existing artifact is not a private regular file")
+	}
 	existingMetadata, err := inspectOperationWorkerOCIArchive(finalPath)
 	if err == nil {
 		if existingMetadata.ArchiveDigest != archiveDigest {
@@ -974,10 +964,13 @@ func publishOperationWorkerArtifact(
 		return "", fmt.Errorf("inspect destination artifact: %w", statErr)
 	}
 
-	if err := os.Rename(stagingPath, finalPath); err != nil {
+	if err := os.Link(stagingPath, finalPath); err != nil {
 		return "", fmt.Errorf("publish content-addressed artifact: %w", err)
 	}
 
+	if err := os.Remove(stagingPath); err != nil {
+		return "", err
+	}
 	return finalPath, nil
 }
 
