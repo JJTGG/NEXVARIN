@@ -782,6 +782,9 @@ func runEngineMultiProcessBuild(t *testing.T, deploy, preview, recoverAPI bool) 
 			restartEngineTestProcess(t, &engine.ingress, binary, engine.ingressEnvironment, "deployment route ingress controller starting")
 		}
 		deploymentID, upstream := verifyEngineArtifactDeployment(t, fixture, engine, buildkit, podman, podmanEnv, artifact)
+		if !preview {
+			verifyWorkerCrashRecovery(t, fixture, &engine, binary, workerEnv, podman, podmanEnv, artifact)
+		}
 		if preview {
 			originalID := gate.interruptIngress(t, fixture, &engine, binary, deploymentID)
 			routeID := verifyEnginePreviewRoute(t, fixture, engine, buildkit, deploymentID, upstream)
