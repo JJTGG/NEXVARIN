@@ -438,6 +438,7 @@ func configuredEngineTestBinary(t *testing.T) string {
 type engineTestOrchestrator struct {
 	api                engineTestHTTPClient
 	controlEnvironment []string
+	ingressEnvironment []string
 	control            *engineTestProcess
 	ingress            *engineTestProcess
 	worker             *engineTestProcess
@@ -477,7 +478,7 @@ func startEngineTestOrchestrator(t *testing.T, binary string, fixture *operation
 		worker.waitForStartup(t, ctx, "operation worker starting")
 	}
 
-	ingress := startEngineTestProcess(t, "ingress", binary, append(
+	ingressEnvironment := append(
 		engineTestBaseEnv(t.TempDir()),
 		"NEXVARIN_PROCESS=ingress",
 		"DATABASE_URL="+databaseURL,
@@ -485,7 +486,8 @@ func startEngineTestOrchestrator(t *testing.T, binary string, fixture *operation
 		"NEXVARIN_CADDY_SERVER_NAME=nexvarin",
 		"NEXVARIN_PREVIEW_SUFFIX=preview.example.test",
 		"NEXVARIN_INGRESS_WORKER_ID=multiprocess-ingress",
-	))
+	)
+	ingress := startEngineTestProcess(t, "ingress", binary, ingressEnvironment)
 	ingress.waitForStartup(t, ctx, "deployment route ingress controller starting")
 	control.assertAlive(t)
 	ingress.assertAlive(t)
@@ -495,6 +497,7 @@ func startEngineTestOrchestrator(t *testing.T, binary string, fixture *operation
 	return engineTestOrchestrator{
 		api:                api,
 		controlEnvironment: controlEnvironment,
+		ingressEnvironment: ingressEnvironment,
 		control:            control,
 		ingress:            ingress,
 		worker:             worker,
@@ -764,9 +767,18 @@ func runEngineMultiProcessBuild(t *testing.T, deploy, preview, recoverAPI bool) 
 		verifyEngineAPIRestart(t, fixture, &engine, buildkit, binary, path, body, operation.ID, artifact)
 	}
 	if deploy {
+		restartEngineTestProcess(t, &engine.worker, binary, workerEnv, "operation worker starting")
+		engine.control.assertAlive(t)
+		engine.ingress.assertAlive(t)
+		buildkit.assertAlive(t)
 		deploymentID, upstream := verifyEngineArtifactDeployment(t, fixture, engine, buildkit, podman, podmanEnv, artifact)
 		if preview {
-			verifyEnginePreviewRoute(t, fixture, engine, buildkit, deploymentID, upstream)
+			routeID := verifyEnginePreviewRoute(t, fixture, engine, buildkit, deploymentID, upstream)
+			restartEngineTestProcess(t, &engine.ingress, binary, engine.ingressEnvironment, "deployment route ingress controller starting")
+			if recoveredID := verifyEnginePreviewRoute(t, fixture, engine, buildkit, deploymentID, upstream); recoveredID != routeID {
+				t.Fatal("ingress restart changed durable route identity")
+			}
+			t.Log("verified preview route identity and HTTP service after ingress restart")
 		}
 	}
 	engine.worker.stop(t)
@@ -1201,7 +1213,7 @@ func verifyEngineArtifactDeployment(t *testing.T, fixture *operationStoreTestFix
 	return deploymentID, upstream
 }
 
-func verifyEnginePreviewRoute(t *testing.T, fixture *operationStoreTestFixture, engine engineTestOrchestrator, buildkit *engineTestProcess, deploymentID, upstream string) {
+func verifyEnginePreviewRoute(t *testing.T, fixture *operationStoreTestFixture, engine engineTestOrchestrator, buildkit *engineTestProcess, deploymentID, upstream string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
@@ -1333,4 +1345,25 @@ func verifyEnginePreviewRoute(t *testing.T, fixture *operationStoreTestFixture, 
 		t.Fatalf("operator-owned route no longer serves its original response (HTTP %d)", status)
 	}
 	t.Log("verified discovered preview route, live Caddy reverse proxy and hostname isolation")
+	return routeID
+}
+
+// restartEngineTestProcess verifies a graceful process restart, not crash recovery.
+func restartEngineTestProcess(t *testing.T, process **engineTestProcess, binary string, environment []string, startupMessage string) {
+	t.Helper()
+	original := *process
+	original.stop(t)
+	select {
+	case <-original.done:
+		if original.waitErr != nil {
+			t.Fatal("process failed to exit cleanly before restart")
+		}
+	default:
+		t.Fatal("original process remains active")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	*process = startEngineTestProcess(t, original.name, binary, environment)
+	(*process).waitForStartup(t, ctx, startupMessage)
+	t.Logf("verified graceful %s process restart", original.name)
 }
