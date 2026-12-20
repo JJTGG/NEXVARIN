@@ -700,7 +700,7 @@ func runEngineMultiProcessBuild(t *testing.T, deploy, preview, recoverAPI bool) 
 	interruptPublication := !deploy && !recoverAPI
 	if interruptPublication {
 		if _, err := fixture.pool.Exec(ctx, `
-			CREATE FUNCTION nx_test_interrupt_publication() RETURNS trigger LANGUAGE plpgsql AS $
+			CREATE FUNCTION nx_test_interrupt_publication() RETURNS trigger LANGUAGE plpgsql AS $fault$
 			BEGIN
 				IF NEW.verification_status='verified' AND EXISTS (
 					SELECT 1 FROM operations WHERE id=NEW.build_operation_id AND status='running'
@@ -709,7 +709,7 @@ func runEngineMultiProcessBuild(t *testing.T, deploy, preview, recoverAPI bool) 
 				END IF;
 				RETURN NEW;
 			END;
-			$;
+			$fault$;
 			CREATE TRIGGER nx_test_interrupt_publication BEFORE UPDATE ON artifacts
 			FOR EACH ROW EXECUTE FUNCTION nx_test_interrupt_publication();
 		`); err != nil {
