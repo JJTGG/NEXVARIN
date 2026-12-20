@@ -434,3 +434,62 @@ func TestDeploymentRouteIngressRunnerIntegrationDiscardsConnectionAfterLockRelea
 		)
 	}
 }
+
+func TestIngressRepairsMissingActiveRoute(t *testing.T) {
+	caddy := startCaddyAdminIntegration(t)
+	fixture := newDeploymentRouteReconcileIntegrationFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	adapter := caddyRouteMutator{
+		Client:        caddy.client,
+		ServerName:    "nexvarin",
+		PreviewSuffix: "preview.example.test",
+	}
+	runner := newDeploymentRouteIngressRunnerForTest(fixture, adapter, "drift-check")
+	step := func(want bool) {
+		t.Helper()
+		if processed, err := runner.RunOnce(ctx); err != nil || processed != want {
+			t.Fatalf("ingress processed=%t, want %t, err=%v", processed, want, err)
+		}
+	}
+	step(false)
+	if err := fixture.prepareDeploymentReady(ctx, fixture.deploymentID); err != nil {
+		t.Fatal(err)
+	}
+	step(true)
+	pending := assertDeploymentRouteReconcileObservation(t, ctx, fixture, "pending", "", false)
+	step(true)
+	active := assertDeploymentRouteReconcileObservation(t, ctx, fixture, "active", pending.Hostname, true)
+	step(false)
+
+	// Remove only the fixture route from live configuration, leaving
+	// PostgreSQL's desired and observed generations unchanged.
+	if _, err := adapter.RemoveRoute(ctx, caddyRouteIDPrefix+active.ID, active.Hostname); err != nil {
+		t.Fatal(err)
+	}
+	routes, _ := caddy.readServerRoutes(t)
+	if len(caddyAdminIntegrationNamespaceRoutes(t, routes)) != 0 {
+		t.Fatal("fixture route still present before drift check")
+	}
+	if _, err := fixture.pool.Exec(ctx, `
+		UPDATE deployment_routes SET last_reconciled_at=clock_timestamp()-interval '6 minutes'
+		WHERE id=$1::uuid
+	`, active.ID); err != nil {
+		t.Fatal(err)
+	}
+	step(true)
+	repaired := assertDeploymentRouteReconcileObservation(t, ctx, fixture, "active", active.Hostname, true)
+	if repaired.ID != active.ID || repaired.DesiredGeneration != active.DesiredGeneration {
+		t.Fatal("repair changed route identity or desired generation")
+	}
+	routes, _ = caddy.readServerRoutes(t)
+	ns := caddyAdminIntegrationNamespaceRoutes(t, routes)
+	if len(routes) != 2 || len(ns) != 1 || routes[1]["@id"] != caddyAdminIntegrationOperatorRouteID {
+		t.Fatal("unexpected Caddy inventory after repair")
+	}
+	installed, ok := ns[0].(map[string]any)
+	if !ok || installed["@id"] != caddyRouteIDPrefix+active.ID {
+		t.Fatal("wrong route restored")
+	}
+	step(false)
+}

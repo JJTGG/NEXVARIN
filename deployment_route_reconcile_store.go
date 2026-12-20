@@ -128,6 +128,12 @@ func claimDeploymentRoutes(
 			  AND (
 				  route.observed_generation
 				      IS DISTINCT FROM route.desired_generation
+				  OR (
+					  route.observed_state = 'active'
+					  AND route.desired_state = 'active'
+					  AND (route.last_reconciled_at IS NULL OR
+					       route.last_reconciled_at <= statement_timestamp() - interval '5 minutes')
+				  )
 				  OR route.observed_state IN (
 					  'pending',
 					  'removing',
@@ -139,6 +145,8 @@ func claimDeploymentRoutes(
 				  OR route.lease_expires_at <= clock_timestamp()
 			  )
 			ORDER BY
+				-- Prioritize new work over periodic read-back of converged routes.
+				(route.observed_state = 'active' AND route.observed_generation IS NOT DISTINCT FROM route.desired_generation),
 				route.next_reconcile_at,
 				route.created_at,
 				route.id
