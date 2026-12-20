@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1079,12 +1080,19 @@ func verifyEngineArtifactDeployment(t *testing.T, fixture *operationStoreTestFix
 				continue
 			}
 			// Confirm ownership rather than removing a conflicting object.
-			label, code, err := engineTestPodmanCommand(cleanupCtx, podman, env, "container", "inspect", "--format", "{{index .Config.Labels \"io.nexvarin.operation-id\"}}", name)
-			if err != nil || code != 0 || label != operationID {
-				t.Error("refusing cleanup of a container without the fixture operation label")
+			raw, code, err := engineTestPodmanCommand(cleanupCtx, podman, env, "container", "inspect", name)
+			var entries []operationWorkerDeployPodmanContainer
+			if err != nil || code != 0 || json.Unmarshal([]byte(raw), &entries) != nil || len(entries) != 1 ||
+				entries[0].Config.Labels[operationWorkerDeployPodmanOperationLabel] != operationID ||
+				entries[0].Config.Labels[operationWorkerDeployPodmanDeploymentLabel] != id {
+				t.Error("refusing cleanup without both fixture ownership labels")
 				continue
 			}
-			if _, code, err := engineTestPodmanCommand(cleanupCtx, podman, env, "container", "rm", "--force", name); err != nil || code != 0 {
+			if decoded, err := hex.DecodeString(entries[0].ID); err != nil || len(decoded) != 32 {
+				t.Error("refusing cleanup without a full container ID")
+				continue
+			}
+			if _, code, err := engineTestPodmanCommand(cleanupCtx, podman, env, "container", "rm", "--force", entries[0].ID); err != nil || code != 0 {
 				t.Error("could not remove fixture-owned deployment container")
 			}
 		}
@@ -1099,6 +1107,10 @@ func verifyEngineArtifactDeployment(t *testing.T, fixture *operationStoreTestFix
 			if _, code, err := engineTestPodmanCommand(cleanupCtx, podman, env, "image", "rm", image); err != nil || code != 0 {
 				t.Error("could not remove fixture-owned image")
 			}
+		}
+		remaining, code, err := engineTestPodmanCommand(cleanupCtx, podman, env, "ps", "--all", "--quiet")
+		if err != nil || code != 0 || remaining != "" {
+			t.Error("isolated Podman store did not return to zero containers")
 		}
 		// Ingress may have discovered a route during the deployment test.
 		// Remove only this project's routes before its fixture FK cleanup.
@@ -1184,12 +1196,37 @@ func verifyEngineArtifactDeployment(t *testing.T, fixture *operationStoreTestFix
 		} `json:"State"`
 		Config struct {
 			Labels map[string]string `json:"Labels"`
+			Env    []string          `json:"Env"`
 		} `json:"Config"`
+		HostConfig *struct {
+			Privileged  bool     `json:"Privileged"`
+			NetworkMode string   `json:"NetworkMode"`
+			SecurityOpt []string `json:"SecurityOpt"`
+		} `json:"HostConfig"`
+		Mounts []struct {
+			Type string `json:"Type"`
+		} `json:"Mounts"`
 	}
 	if err != nil || code != 0 || json.Unmarshal([]byte(raw), &containers) != nil || len(containers) != 1 {
 		t.Fatal("could not independently inspect deployed container")
 	}
 	instance := containers[0]
+	if instance.HostConfig == nil || instance.HostConfig.Privileged ||
+		!strings.HasPrefix(instance.HostConfig.NetworkMode, "slirp4netns") ||
+		!slices.Contains(instance.HostConfig.SecurityOpt, "no-new-privileges") {
+		t.Fatal("unexpected runtime network or privilege configuration")
+	}
+	for _, mount := range instance.Mounts {
+		if mount.Type != "tmpfs" {
+			t.Fatal("unexpected persistent or host mount in scratch application")
+		}
+	}
+	for _, entry := range instance.Config.Env {
+		key, _, _ := strings.Cut(entry, "=")
+		if key == "DATABASE_URL" || key == "TEST_DATABASE_URL" || strings.HasPrefix(key, "NEXVARIN_") {
+			t.Fatal("engine configuration leaked into application environment")
+		}
+	}
 	labels := instance.Config.Labels
 	if instance.ID != containerID || !instance.State.Running ||
 		labels[operationWorkerDeployPodmanOperationLabel] != operation.ID ||

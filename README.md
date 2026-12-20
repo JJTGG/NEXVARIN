@@ -136,11 +136,11 @@ The initial scope is deliberately bounded. Public registration, arbitrary untrus
 | Build engine | BuildKit; installed and independently smoke-tested |
 | Build artifact | OCI-compatible archive; manual BuildKit-to-Podman transfer smoke-tested |
 | Initial runtime | Rootless Podman; independently smoke-tested |
-| Initial ingress | Caddy; integration and end-to-end acceptance outstanding |
+| Initial ingress | Caddy with verified loopback preview routing in CI |
 | Web console | Planned; not yet established as part of the initial engine |
 | Telemetry | OpenTelemetry remains a planned direction |
 
-The local BuildKit-to-Podman smoke test validates that the development environment can build, export, load, and run an OCI image. It does not yet prove that NEXVARIN's production execution path transfers and deploys the exact artifact produced by its own build operation.
+The disposable Linux acceptance workflow builds from a controlled HTTPS Git repository, verifies the archive digest, deploys through rootless Podman and serves the application through Caddy. See the [engine runbook](docs/operations/engine.md) for startup, supervision, recovery and remaining release checks.
 
 Technology choices may evolve where testing identifies a concrete compatibility, security, or operational reason to change them.
 
