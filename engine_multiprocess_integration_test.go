@@ -691,7 +691,7 @@ func runEngineMultiProcessBuild(t *testing.T, deploy, preview, recoverAPI bool) 
 		"NEXVARIN_GIT_CA_FILE="+git.caPath,
 	)
 	caddyListenAddress := "127.0.0.1:0"
-	if preview {
+	if deploy || preview {
 		caddyListenAddress = engineTestListenAddress(t)
 	}
 	engine := startEngineTestOrchestrator(t, binary, fixture, workerEnv, caddyListenAddress)

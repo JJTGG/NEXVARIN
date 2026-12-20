@@ -321,7 +321,7 @@ jobs:
             | tee "$work_dir/deploy-result.log"
           grep -E '^--- PASS: TestEngineMultiProcessDeploymentIntegration \(' "$work_dir/deploy-result.log"
           echo "Validated the actual BuildKit artifact in a rootless deployment with fixture HTTP response."
-          echo "Live Caddy preview routing and failure recovery are not covered by this gate."
+          echo "Validated worker-crash reconciliation, original runtime identity and recovered preview HTTP routing."
 
       - name: Exercise live Caddy preview routing
         shell: bash
