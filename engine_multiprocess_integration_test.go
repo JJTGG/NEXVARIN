@@ -694,6 +694,35 @@ func runEngineMultiProcessBuild(t *testing.T, deploy, preview, recoverAPI bool) 
 	if deploy || preview {
 		caddyListenAddress = engineTestListenAddress(t)
 	}
+	// Interrupt registration after the real exporter publishes its file.
+	// The fault only rejects the original running worker's promotion.
+	// The replacement decision must come from the normal recovery path.
+	interruptPublication := !deploy && !recoverAPI
+	if interruptPublication {
+		if _, err := fixture.pool.Exec(ctx, `
+			CREATE FUNCTION nx_test_interrupt_publication() RETURNS trigger LANGUAGE plpgsql AS $
+			BEGIN
+				IF NEW.verification_status='verified' AND EXISTS (
+					SELECT 1 FROM operations WHERE id=NEW.build_operation_id AND status='running'
+				) THEN
+					RAISE EXCEPTION 'simulated publication acknowledgement failure';
+				END IF;
+				RETURN NEW;
+			END;
+			$;
+			CREATE TRIGGER nx_test_interrupt_publication BEFORE UPDATE ON artifacts
+			FOR EACH ROW EXECUTE FUNCTION nx_test_interrupt_publication();
+		`); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stop()
+			if _, err := fixture.pool.Exec(cleanup, "DROP TRIGGER nx_test_interrupt_publication ON artifacts; DROP FUNCTION nx_test_interrupt_publication()"); err != nil {
+				t.Error(err)
+			}
+		})
+	}
 	engine := startEngineTestOrchestrator(t, binary, fixture, workerEnv, caddyListenAddress)
 	path := "/v1/projects/" + fixture.projectID + "/repositories/" + fixture.repositoryID
 	body, err := json.Marshal(map[string]string{"operationType": "build", "sourceRevision": git.revision})
@@ -733,8 +762,11 @@ func runEngineMultiProcessBuild(t *testing.T, deploy, preview, recoverAPI bool) 
 		if string(observed.Status) == "succeeded" {
 			break
 		}
+		if observed.Status == operationStatusNeedsReconciliation && !interruptPublication {
+			t.Fatal("unexpected build uncertainty")
+		}
 		switch string(observed.Status) {
-		case "failed", "needs_reconciliation", "cancelled":
+		case "failed", "cancelled":
 			t.Fatalf("build operation reached unsuccessful state %q (attempt %d)", observed.Status, observed.AttemptCount)
 		}
 		select {
@@ -769,6 +801,18 @@ func runEngineMultiProcessBuild(t *testing.T, deploy, preview, recoverAPI bool) 
 		t.Fatal("stored archive bytes do not match the API artifact digest")
 	}
 	t.Log("verified API-created build and stored OCI artifact SHA-256")
+	if interruptPublication {
+		var count int
+		if err := fixture.pool.QueryRow(ctx, `
+			SELECT count(*) FROM operations o JOIN operation_events e ON e.operation_id=o.id
+			WHERE o.id=$1::uuid AND o.attempt_count=1 AND o.status='succeeded'
+			  AND e.from_status='needs_reconciliation' AND e.to_status='succeeded'
+			  AND e.details->>'artifactId'=$2 AND e.details->>'evidence'='verified_oci_archive'
+		`, operation.ID, artifact.ID).Scan(&count); err != nil || count != 1 {
+			t.Fatal("missing unique recovery of published BuildKit archive")
+		}
+		t.Log("verified recovery of interrupted OCI registration on the original build attempt")
+	}
 	if recoverAPI {
 		databaseGate.verifyOutage(t, fixture, &engine, binary, workerEnv, path, body, operation.ID)
 		verifyEngineAPIRestart(t, fixture, &engine, buildkit, binary, path, body, operation.ID, artifact)

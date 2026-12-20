@@ -455,9 +455,11 @@ The build gate requires `NEXVARIN_ENGINE_BUILD_INTEGRATION=1`, the controlled HT
 
 The API recovery gate routes child database connections through a private loopback TCP relay. Supply a PostgreSQL URL with an explicit 127.0.0.1 host and port. The fixture pool retains its direct connection. The relay closes existing connections and rejects new ones while the test checks readiness, write rejection and process exits. The test then restores connectivity, supervises worker and ingress restarts, and runs the API restart and replay checks.
 
-The deployment gate also interrupts two separate operations immediately before and after a detached Podman run. The wrapper waits for the real command to succeed in the second case. The replacement worker waits for real lease expiry. Both operations must remain unpublished and enter reconciliation with one attempt. The harness inspects the isolated runtime before and after recovery and replays each original idempotency key.
+The deployment gate also interrupts two separate operations immediately before and after a detached Podman run. The wrapper waits for the real command to succeed in the second case. The replacement worker waits for real lease expiry. Both operations enter reconciliation with one attempt. The absent instance remains unpublished. The healthy instance must retain its original container ID and serve its preview through Caddy after verified adoption. The harness inspects the isolated runtime before and after recovery and replays each original idempotency key.
 
 The preview gate interposes a Unix socket on the ingress admin path only. It withholds the first successful mutation response until the controller is killed. The replacement must discover the existing route after lease expiry, without a second write. The harness independently checks live configuration, hostname isolation and the durable route identity.
+
+The build-only gate injects a database error when the running worker attempts to promote its published archive. Recovery must verify the original archive, preserve one execution attempt and produce one audited recovery event. The deployment and preview gates independently exercise normal registration.
 
 ## 9. End-to-End Acceptance
 
