@@ -1,10 +1,10 @@
 # NEXVARIN Console — P1 interface, security and integration specification
 
-**Revision:** 0.1 — proposed for review  
+**Revision:** 0.1 — approved specification  
 **Date:** 2026-12-21  
 **Architecture:** [approved v0.1](architecture-and-delivery-plan.md)  
 **Engine reference:** `7dac0221c664d396b5a24c58a34ca8f114f64efd`  
-**Status:** Specification only. No new endpoints, connector, deployment profile, authentication service or UI are implemented by this document.
+**Status:** Approved by JAYJAYTGG on 2026-12-21. Specification only. No new endpoints, connector, deployment profile, authentication service or UI are implemented by this document.
 
 ## 1. Invariants
 
@@ -173,7 +173,7 @@ Build form rejects invalid revision locally then server revalidates. Deploy dial
 | C4 Full deployment console and self-hosting | C3/E1/E2 | Engine builds and deploys Console, protected operator access; actual ordinary workload management |
 | R1 Release | C4 + Engine persistent-host acceptance | Reboot/restore/supervision/uncertainty, host bootstrap/rollback, documented version/digest and release review |
 
-P1 is ready for review, not yet approved. C1/C2 can begin only after specification review; E1/E2 need design review and actual host validation. Treat January 15 as a conditional milestone, not a security deadline. No Engine PR merge or production deployment implied.
+P1 is approved; C1/C2 may begin. E1/E2 need design review and actual host validation. Treat January 15 as a conditional milestone, not a security deadline. No Engine PR merge or production deployment implied.
 
 ### Open implementation decisions
 
