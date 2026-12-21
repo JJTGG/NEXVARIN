@@ -1,0 +1,89 @@
+name: Console foundation validation
+
+on:
+  push:
+    branches: ['console/foundation']
+  pull_request:
+    paths:
+      - 'console/**'
+      - '.github/workflows/console-foundation.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  console:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: console_test
+          POSTGRES_USER: console_test
+          POSTGRES_PASSWORD: console_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U console_test -d console_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: console/server/go.sum
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: console/web/package-lock.json
+      - name: Validate and compile frontend
+        working-directory: console/web
+        run: |
+          npm ci
+          npm run lint
+          npm run build
+      - name: Go formatting, tests, vet and binary
+        working-directory: console/server
+        run: |
+          test -z "$(gofmt -l *.go)"
+          go test -race -count=1 ./...
+          go vet ./...
+          mkdir -p ../bin
+          go build -trimpath -o ../bin/nexvarin-console .
+      - name: Install browser
+        working-directory: console/web
+        run: |
+          if ! npx playwright install --with-deps chromium --only-shell; then
+            # Use the same pinned Chrome for Testing build directly when the
+            # Playwright CDN is unavailable.
+            version="$(node -p "require('./node_modules/playwright-core/browsers.json').browsers.find(x => x.name === 'chromium-headless-shell').browserVersion")"
+            [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$ ]]
+            curl --fail --location --retry 3 "https://storage.googleapis.com/chrome-for-testing-public/$version/linux64/chrome-headless-shell-linux64.zip" -o "$RUNNER_TEMP/console-chrome.zip"
+            unzip -q "$RUNNER_TEMP/console-chrome.zip" -d "$RUNNER_TEMP"
+            "$RUNNER_TEMP/chrome-headless-shell-linux64/chrome-headless-shell" --version
+            echo "PLAYWRIGHT_CHROMIUM_EXECUTABLE=$RUNNER_TEMP/chrome-headless-shell-linux64/chrome-headless-shell" >> "$GITHUB_ENV"
+          fi
+      - name: Browser tests with deterministic HTTP fixture
+        working-directory: console/web
+        run: npm run test:e2e
+      - name: Build real Engine API and seed disposable database
+        env:
+          DATABASE_URL: postgresql://console_test:console_test@127.0.0.1:5432/console_test?sslmode=disable
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes postgresql-client
+          go build -mod=mod -o console/bin/nexvarin-engine .
+          for migration in db/migrations/*.sql; do
+            psql "$DATABASE_URL" --no-psqlrc --set=ON_ERROR_STOP=1 --single-transaction --file="$migration"
+          done
+          psql "$DATABASE_URL" --no-psqlrc --set=ON_ERROR_STOP=1 --single-transaction --file=console/tests/seed-real-engine.sql
+      - name: Browser tests with real Engine API and PostgreSQL read fixtures
+        working-directory: console/web
+        env:
+          CONSOLE_TEST_REAL_ENGINE: '1'
+          CONSOLE_TEST_ENGINE_BINARY: ${{ github.workspace }}/console/bin/nexvarin-engine
+          DATABASE_URL: postgresql://console_test:console_test@127.0.0.1:5432/console_test?sslmode=disable
+        run: npm run test:e2e
