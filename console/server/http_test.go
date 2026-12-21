@@ -196,7 +196,7 @@ func TestReadContractScopeAndRedaction(t *testing.T) {
 	if w.Code != 200 || strings.Contains(w.Body.String(), "/private/path") || !strings.Contains(w.Body.String(), "sha256:") {
 		t.Fatal("artifact scope/redaction")
 	}
-	w = req(a, "GET", apiRepoPath()+"/deployments", "", c, "", "")
+	w = req(a, "GET", apiRepoPath()+"/deployments/"+operationID+"/stop", "", c, "", "")
 	if w.Code != 404 {
 		t.Fatal("unimplemented route exposed")
 	}
@@ -380,6 +380,10 @@ func TestSubmissionRoutesStrictAndReplay(t *testing.T) {
 
 func TestDeploymentEligibility(t *testing.T) {
 	a := appFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/artifacts/"+artifactID) {
+			writeJSON(w, 200, artifactFixture(testScope))
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, "/artifacts") {
 			writeJSON(w, 200, map[string]any{"items": []any{artifactFixture(testScope)}})
 			return

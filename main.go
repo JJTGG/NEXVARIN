@@ -397,6 +397,14 @@ func newHTTPHandler(
 		),
 	)
 
+	for _, route := range []struct{ path, kind string }{
+		{"/artifacts/{id}", "artifact"},
+		{"/deployments", "deployments"},
+		{"/deployments/{id}", "deployment"},
+	} {
+		mux.Handle("GET /v1/projects/{projectId}/repositories/{repositoryId}"+route.path, repositoryReadHandler(pool, operationAuthenticator, route.kind))
+	}
+
 	mux.Handle(
 		"GET /v1/operations/{operationId}",
 		getOperationHandler(

@@ -53,6 +53,9 @@ func newApp(cfg config) *app {
 	m.HandleFunc("GET "+prefix+"/artifacts/{id}/deployment-eligibility", a.auth(a.scoped(a.deploymentEligibility)))
 	m.HandleFunc("GET "+prefix+"/operations/{id}", a.auth(a.scoped(a.operation)))
 	m.HandleFunc("GET "+prefix+"/artifacts", a.auth(a.scoped(a.artifacts)))
+	m.HandleFunc("GET "+prefix+"/artifacts/{id}", a.auth(a.scoped(a.artifactDetail)))
+	m.HandleFunc("GET "+prefix+"/deployments", a.auth(a.scoped(a.deploymentList)))
+	m.HandleFunc("GET "+prefix+"/deployments/{id}", a.auth(a.scoped(a.deploymentDetail)))
 	m.HandleFunc("/", a.static)
 	a.mux = m
 	return a
@@ -362,7 +365,7 @@ func (a *app) static(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	allowed := p == "/" || p == "/login" || p == "/overview" || p == "/repositories" || p == "/operations" || p == "/builds" || p == "/artifacts" || p == "/deployments" || p == "/session"
-	if strings.HasPrefix(p, "/operations/") && uuidPattern.MatchString(strings.TrimPrefix(p, "/operations/")) {
+	if (strings.HasPrefix(p, "/operations/") && uuidPattern.MatchString(strings.TrimPrefix(p, "/operations/"))) || (strings.HasPrefix(p, "/deployments/") && uuidPattern.MatchString(strings.TrimPrefix(p, "/deployments/"))) {
 		allowed = true
 	}
 	if !allowed {

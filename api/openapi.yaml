@@ -364,6 +364,126 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /v1/projects/{projectId}/repositories/{repositoryId}/artifacts/{id}:
+    get:
+      tags: [Artifacts]
+      operationId: getVerifiedArtifact
+      summary: Read scoped verified artifact
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/RepositoryId"
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        "200":
+          description: Authorized snapshot; no live health assertion.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Artifact"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          description: Invalid identifier or query.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Read or authentication unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+
+  /v1/projects/{projectId}/repositories/{repositoryId}/deployments:
+    get:
+      tags: [Deployments]
+      operationId: listDeployments
+      summary: Read scoped recorded deployment state
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/RepositoryId"
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 20}
+        - name: cursor
+          in: query
+          schema: {type: string, minLength: 1, maxLength: 1024}
+        - name: operationId
+          in: query
+          description: Exact lastOperationId filter; cursor bound to this filter and scope.
+          schema: {type: string, format: uuid}
+      responses:
+        "200":
+          description: Authorized snapshot; no live health assertion.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeploymentPage"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          description: Invalid identifier or query.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Read or authentication unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+
+  /v1/projects/{projectId}/repositories/{repositoryId}/deployments/{id}:
+    get:
+      tags: [Deployments]
+      operationId: getDeployment
+      summary: Read scoped recorded deployment state
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/RepositoryId"
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        "200":
+          description: Authorized snapshot; no live health assertion.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Deployment"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          description: Invalid identifier or query.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Read or authentication unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+
 components:
   securitySchemes:
     bearerAuth:
@@ -693,6 +813,50 @@ components:
         imageReference:
           type: string
           description: Deterministic image reference assigned to this build when available.
+
+    DeploymentPage:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/Deployment"}
+        nextCursor: {type: [string, "null"]}
+    Deployment:
+      type: object
+      required: [id, projectId, repositoryId, artifactId, lastOperationId, environment, desiredState, observedState, createdAt, updatedAt, deletedAt, route]
+      properties:
+        id: {type: string, format: uuid}
+        projectId: {type: string, format: uuid}
+        repositoryId: {type: string, format: uuid}
+        artifactId: {type: [string, "null"], format: uuid}
+        lastOperationId: {type: [string, "null"], format: uuid}
+        environment: {type: string, const: preview}
+        desiredState: {type: string, enum: [active, inactive, deleted]}
+        observedState: {type: string, enum: [unknown, pending, deploying, ready, failed, stopping, stopped, deleting, deleted, needs_reconciliation]}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+        deletedAt: {type: [string, "null"], format: date-time}
+        route:
+          oneOf:
+            - $ref: "#/components/schemas/RouteObservation"
+            - type: "null"
+    RouteObservation:
+      type: object
+      required: [id, hostname, desiredState, observedState, desiredGeneration, observedGeneration, lastReconciledAt, lastErrorCode, linkEligible]
+      properties:
+        id: {type: string, format: uuid}
+        hostname: {type: string}
+        desiredState: {type: string, enum: [active, inactive]}
+        observedState: {type: string, enum: [pending, active, removing, removed, needs_reconciliation]}
+        desiredGeneration: {type: string, pattern: '^[1-9][0-9]*$'}
+        observedGeneration: {type: [string, "null"], pattern: '^[1-9][0-9]*$'}
+        lastReconciledAt: {type: [string, "null"], format: date-time}
+        lastErrorCode: {type: [string, "null"]}
+        linkEligible:
+          type: boolean
+          const: false
+          description: Disabled until trusted HTTPS access policy is implemented and verified.
 
     Problem:
       type: object

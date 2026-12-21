@@ -104,7 +104,7 @@ export const scopePath = (scope: Scope) =>
   encodeURIComponent(scope.repositoryId)
 export function pagePath(
   scope: Scope,
-  resource: 'operations' | 'artifacts',
+  resource: 'operations' | 'artifacts' | 'deployments',
   cursor?: string,
 ) {
   const query = new URLSearchParams({ limit: '20' })
@@ -215,4 +215,14 @@ export async function submitIntent(
       'Invalid acceptance response. Recover using the same intent.',
     )
   }
+}
+
+
+export type Deployment = {
+  id: string; projectId: string; repositoryId: string; artifactId: string | null;
+  lastOperationId: string | null; environment: string; desiredState: string;
+  observedState: string; createdAt: string; updatedAt: string; deletedAt: string | null;
+  route: null | {id: string; hostname: string; desiredState: string; observedState: string;
+    desiredGeneration: string; observedGeneration: string | null; lastReconciledAt: string | null;
+    lastErrorCode: string | null; linkEligible: boolean}
 }

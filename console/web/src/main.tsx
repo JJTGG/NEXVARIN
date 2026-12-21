@@ -6,6 +6,7 @@ import { ApiError, request, scopePath, pagePath } from './api'
 import type {
   Artifact,
   Connection,
+  Deployment,
   Observation,
   Operation,
   Page,
@@ -400,7 +401,7 @@ function Repositories({ scope }: { scope: Scope }) {
 }
 function usePages<T extends { id: string }>(
   scope: Scope,
-  resource: 'operations' | 'artifacts',
+  resource: 'operations' | 'artifacts' | 'deployments',
 ) {
   const [data, setData] = useState<Page<T>>({ items: [], nextCursor: null })
   const [loaded, setLoaded] = useState(false)
@@ -469,7 +470,7 @@ function History({ scope, kind }: { scope: Scope; kind?: 'build' | 'deploy' }) {
   return (
     <>
       <Heading
-        title={title}
+        title={kind === 'deploy' ? 'Deployment operations' : title}
         description={description}
         action={
           <button onClick={() => void list.load()} disabled={list.loading}>
@@ -480,8 +481,7 @@ function History({ scope, kind }: { scope: Scope; kind?: 'build' | 'deploy' }) {
       {kind === 'deploy' && (
         <Notice>
           Choose a verified artifact on the <a href="/artifacts">Artifacts</a>{' '}
-          page to submit a deployment. Runtime and route state are not yet
-          available.
+          page to submit a deployment.
         </Notice>
       )}
       <div className="card">
@@ -612,10 +612,68 @@ function OperationDetail({ scope, id }: { scope: Scope; id: string }) {
             <dd>{date(op.finishedAt)}</dd>
           </dl>
           <small>Fetched {date(record.fetchedAt)}</small>
+          {op.operationType==='deploy' && <DeploymentOperationLink scope={scope} id={op.id}/>}
         </article>
       )}
     </>
   )
+}
+function DeploymentOperationLink({scope,id}: {scope:Scope;id:string}){
+  const record=useResource<Page<Deployment>>(scopePath(scope)+'/deployments?limit=1&operationId='+encodeURIComponent(id))
+  if(record.loading && !record.data) return <p role="status">Checking deployment record…</p>
+  if(record.error) return <p>Deployment record unavailable. <button onClick={record.refresh}>Refresh relation</button></p>
+  const d=record.data?.items[0]
+  return d ? <p><a href={'/deployments/'+d.id}>View recorded deployment</a></p> : <p>No deployment linked to this operation in the latest observation. <button onClick={record.refresh}>Refresh relation</button></p>
+}
+function DeploymentHistory({scope}: {scope: Scope}) {
+  const list = usePages<Deployment>(scope, 'deployments')
+  return <>
+    <Heading title="Deployments" description="Persisted workload and ingress observations, not live application health." action={<button onClick={()=>void list.load()} disabled={list.loading}>Refresh records</button>}/>
+    <div className="card">
+      {list.error && <Notice error>{list.error}{list.loaded ? ' Showing last loaded records.' : ''}</Notice>}
+      {list.loading && !list.loaded && <p role="status">Loading deployment records…</p>}
+      {list.loaded && list.data.items.length===0 && <p>No recorded deployments in this scope.</p>}
+      {list.data.items.map(d=><article key={d.id} className="details">
+        <h3><a href={'/deployments/'+d.id}>{d.id}</a></h3>
+        <p>Desired: {label(d.desiredState)} · Recorded: {label(d.observedState)}</p>
+        <p>Route: {d.route ? label(d.route.observedState) : 'No recorded route'}</p>
+      </article>)}
+      <div className="panel-footer"><small>Fetched {date(list.fetched)}</small>{list.data.nextCursor && <button disabled={list.loading} onClick={()=>void list.load(list.data.nextCursor ?? undefined)}>Load more records</button>}</div>
+    </div>
+  </>
+}
+const pollDeployment = () => true
+function DeploymentDetail({scope,id}: {scope: Scope; id:string}) {
+  const record=useResource<Deployment>(scopePath(scope)+'/deployments/'+encodeURIComponent(id),pollDeployment)
+  const d=record.data
+  return <>
+    <a className="back" href="/deployments">← Deployments</a>
+    <Heading title="Deployment details" description={id} action={<button disabled={record.loading} onClick={record.refresh}>Refresh</button>}/>
+    {record.error && <Notice error>{record.error}{d ? ' Showing last recorded snapshot.' : ''}</Notice>}
+    {record.loading && !d && <p role="status">Loading deployment…</p>}
+    {d && <article className="card details">
+      <Notice>Recorded state is not live workload health. Preview links are disabled pending verified HTTPS access policy.</Notice>
+      <dl>
+        <dt>Desired state</dt><dd>{label(d.desiredState)}</dd>
+        <dt>Observed state</dt><dd>{label(d.observedState)}</dd>
+        <dt>Artifact</dt><dd className="mono">{d.artifactId ?? '—'}</dd>
+        <dt>Last operation</dt><dd>{d.lastOperationId ? <a href={'/operations/'+d.lastOperationId}>{d.lastOperationId}</a> : '—'}</dd>
+        <dt>Updated</dt><dd>{date(d.updatedAt)}</dd>
+        <dt>Deleted</dt><dd>{date(d.deletedAt ?? undefined)}</dd>
+      </dl>
+      <h2>Route observation</h2>
+      {d.route ? <dl>
+        <dt>Hostname</dt><dd className="mono">{d.route.hostname}</dd>
+        <dt>Desired state</dt><dd>{label(d.route.desiredState)}</dd>
+        <dt>Observed state</dt><dd>{label(d.route.observedState)}</dd>
+        <dt>Desired generation</dt><dd>{d.route.desiredGeneration}</dd>
+        <dt>Observed generation</dt><dd>{d.route.observedGeneration ?? 'Unknown'}</dd>
+        <dt>Last reconciled</dt><dd>{date(d.route.lastReconciledAt ?? undefined)}</dd>
+        <dt>Last error</dt><dd>{d.route.lastErrorCode ?? 'None recorded'}</dd>
+      </dl> : <p>No recorded route.</p>}
+      <small>Fetched {date(record.fetchedAt)}</small>
+    </article>}
+  </>
 }
 function Artifacts({
   scope,
@@ -777,7 +835,9 @@ function Shell({ session }: { session: Session }) {
   else if (currentPath === '/artifacts')
     content = <Artifacts scope={scope} selectArtifact={setSelectedArtifact} />
   else if (currentPath === '/deployments')
-    content = <History scope={scope} kind="deploy" />
+    content = <><DeploymentHistory scope={scope}/><History scope={scope} kind="deploy" /></>
+  else if (currentPath.startsWith('/deployments/'))
+    content = <DeploymentDetail scope={scope} id={currentPath.split('/')[2] ?? ''} />
   else content = <Overview scope={scope} />
   return (
     <div className="layout">

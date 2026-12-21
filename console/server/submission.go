@@ -138,8 +138,7 @@ func (a *app) submitOperation(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, out.Operation)
 }
 
-// Bounded verified-list discovery for the dev UI; not the proposed Engine
-// exact artifact resource. Never treat a scan limit as proof of absence.
+// Availability is established via exact scoped artifact lookup.
 func (a *app) deploymentEligibility(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !uuidPattern.MatchString(id) || r.URL.RawQuery != "" {
@@ -148,39 +147,19 @@ func (a *app) deploymentEligibility(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
-	cursor := ""
-	seen := map[string]bool{}
-	for range 5 {
-		page, err := a.engine.artifacts(ctx, 100, cursor)
-		if err != nil {
-			engineError(w, err)
-			return
-		}
-		for _, artifact := range page.Items {
-			if artifact.ID != id {
-				continue
-			}
-			build, err := a.engine.operation(ctx, artifact.BuildOperationID)
-			if err != nil {
-				engineError(w, err)
-				return
-			}
-			if build.OperationType != "build" || build.Status != "succeeded" || build.SourceRevision == nil || *build.SourceRevision != artifact.SourceRevision {
-				problem(w, 409, "artifact_ineligible", "Verified artifact's associated build is not confirmed succeeded")
-				return
-			}
-			writeJSON(w, 200, artifact)
-			return
-		}
-		if page.NextCursor == nil {
-			problem(w, 404, "not_found", "Resource not found")
-			return
-		}
-		cursor = *page.NextCursor
-		if seen[cursor] {
-			break
-		}
-		seen[cursor] = true
+	artifact, err := a.engine.artifact(ctx, id)
+	if err != nil {
+		engineError(w, err)
+		return
 	}
-	problem(w, 503, "eligibility_unavailable", "Artifact eligibility could not be established within the discovery bound")
+	build, err := a.engine.operation(ctx, artifact.BuildOperationID)
+	if err != nil {
+		engineError(w, err)
+		return
+	}
+	if build.OperationType != "build" || build.Status != "succeeded" || build.SourceRevision == nil || *build.SourceRevision != artifact.SourceRevision {
+		problem(w, 409, "artifact_ineligible", "Verified artifact's associated build is not confirmed succeeded")
+		return
+	}
+	writeJSON(w, 200, artifact)
 }

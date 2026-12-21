@@ -2,7 +2,7 @@ name: Console workflow validation
 
 on:
   push:
-    branches: ['console/foundation', 'console/workflows']
+    branches: ['console/foundation', 'console/workflows', 'console/read-model']
   pull_request:
     paths:
       - 'console/**'
