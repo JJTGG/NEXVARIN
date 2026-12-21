@@ -1,7 +1,7 @@
 # NEXVARIN Console — Architecture and Delivery Plan
 
-**Revision:** 0.1 — proposal for review  
-**Status:** Not approved; architecture/planning only  
+**Revision:** 0.1 — approved architecture baseline  
+**Status:** Approved by JAYJAYTGG on 2026-12-21; architecture/planning only. Implementation and production acceptance remain separate gates.  
 **Date:** 2026-12-21  
 **Engine baseline:** `7dac0221c664d396b5a24c58a34ca8f114f64efd` (Engine PR #1; not merged)  
 **Related:** [Engine integration notes](engine-handoff.md), [OpenAPI](../../api/openapi.yaml)
@@ -191,6 +191,6 @@ Planning target remains January 15, 2027. Proceed with P0–P3 where possible wi
 - Operational: process/host restart under persistent storage, database backup and restore, worker supervision, crash/reconcile behavior, durable idempotency, private ingress recovery, connector credential rotation/revocation and rollback from a broken Console without relying on it. Run on the accepted Linux host; CI alone cannot satisfy these gates.
 - Release approval: record commit/image digest, verified results, operator runbook, known limitations and outstanding risks. No production-ready declaration until required gates pass.
 
-## 10. Decisions requested
+## 10. Decision record
 
-Approve or revise the single-operator scope, React/TypeScript/Vite + Go BFF in a separate Console module, the host connector/profile ADR direction, the restricted operator ingress, the deployment read-model requirement and the release gates. Visual design and the detailed screen specification follow architecture review. No Engine merge, production deployment, new user-facing service or application implementation is implied by this planning document.
+The operator approved this architecture baseline, including the single-operator scope, React/TypeScript/Vite + Go BFF in a separate Console module, the host connector/profile ADR direction, the restricted operator ingress, the deployment read-model requirement and the release gates. The connector direction remains subject to threat-model, ADR and prototype validation; approval is not evidence of runtime safety. Visual design and the detailed screen specification follow architecture review. No Engine merge, production deployment, new user-facing service or application implementation is implied by this planning document.
