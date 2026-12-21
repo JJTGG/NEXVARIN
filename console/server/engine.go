@@ -260,8 +260,7 @@ func (e *Engine) artifacts(ctx context.Context, limit int, cursor string) (Page[
 	return out, nil
 }
 
-// Typed submission contract prepared for C3. The Console HTTP handler
-// deliberately does NOT register mutation routes in the foundation.
+// Typed submission contract. Only build and deploy are allowed.
 type BuildRequest struct {
 	OperationType  string `json:"operationType"`
 	SourceRevision string `json:"sourceRevision"`
@@ -279,9 +278,7 @@ type Submission struct {
 func (e *Engine) submit(ctx context.Context, key string, intent any) (Submission, error) {
 	var result Submission
 	// Only high-entropy URL-safe keys produced by the future Console workflow.
-	if len(key) < 22 || len(key) > 255 || strings.IndexFunc(key, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_')
-	}) >= 0 {
+	if !validSubmissionKey(key) {
 		return result, errors.New("invalid idempotency key")
 	}
 	wantType := ""
@@ -317,4 +314,10 @@ func (e *Engine) submit(ctx context.Context, key string, intent any) (Submission
 	}
 	result.Replayed = status == 200
 	return result, nil
+}
+
+func validSubmissionKey(key string) bool {
+	return !(len(key) < 22 || len(key) > 255 || strings.IndexFunc(key, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_')
+	}) >= 0)
 }

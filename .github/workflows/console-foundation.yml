@@ -1,8 +1,8 @@
-name: Console foundation validation
+name: Console workflow validation
 
 on:
   push:
-    branches: ['console/foundation']
+    branches: ['console/foundation', 'console/workflows']
   pull_request:
     paths:
       - 'console/**'
@@ -80,7 +80,7 @@ jobs:
             psql "$DATABASE_URL" --no-psqlrc --set=ON_ERROR_STOP=1 --single-transaction --file="$migration"
           done
           psql "$DATABASE_URL" --no-psqlrc --set=ON_ERROR_STOP=1 --single-transaction --file=console/tests/seed-real-engine.sql
-      - name: Browser tests with real Engine API and PostgreSQL read fixtures
+      - name: Browser tests with real Engine API and PostgreSQL and durable submissions
         working-directory: console/web
         env:
           CONSOLE_TEST_REAL_ENGINE: '1'

@@ -571,3 +571,30 @@ dd {
     padding: 20px;
   }
 }
+
+.workflow {
+  margin-bottom: 24px;
+}
+.workflow h2 {
+  margin-bottom: 12px;
+}
+.workflow form label {
+  display: grid;
+  gap: 6px;
+  font-weight: 600;
+}
+.workflow p {
+  margin: 8px 0;
+  overflow-wrap: anywhere;
+}
+.workflow-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 16px;
+}
+.review {
+  border-top: 1px solid #dce4ee;
+  padding-top: 12px;
+}

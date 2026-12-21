@@ -95,3 +95,112 @@ test('mobile navigation and scope', async ({ page }) => {
     ),
   ).toBe(true)
 })
+
+test('confirmed build, lost acceptance, refresh recovery and verified deployment', async ({
+  page,
+}) => {
+  await page.goto('/login')
+  await login(page)
+  await page.getByRole('link', { name: 'Builds', exact: true }).click()
+  await page.getByLabel('Full commit revision').fill('c'.repeat(40))
+  await page.getByRole('button', { name: 'Review build' }).click()
+  const endpoint = '**/console/api/v1/projects/*/repositories/*/operations'
+  let acceptedId = '',
+    originalKey = '',
+    originalBody = ''
+  await page.route(endpoint, async (route) => {
+    const req = route.request()
+    if (req.method() !== 'POST') {
+      await route.continue()
+      return
+    }
+    originalKey = req.headers()['idempotency-key'] ?? ''
+    originalBody = req.postData() ?? ''
+    const res = await route.fetch()
+    expect(res.status()).toBe(202)
+    acceptedId = (await res.json()).id
+    await route.abort()
+  })
+  await page.getByRole('button', { name: 'Confirm build' }).click()
+  await expect(
+    page.getByText('Acceptance is unknown.', { exact: false }),
+  ).toBeVisible()
+  await page.unroute(endpoint)
+  await page.reload()
+  await expect(
+    page.getByRole('heading', { name: 'Unresolved intent' }),
+  ).toBeVisible()
+  await page.route(endpoint, async (route) => {
+    if (route.request().method() !== 'POST') {
+      await route.continue()
+      return
+    }
+    expect(route.request().headers()['idempotency-key']).toBe(originalKey)
+    expect(route.request().postData()).toBe(originalBody)
+    const res = await route.fetch()
+    expect(res.status()).toBe(200)
+    expect((await res.json()).id).toBe(acceptedId)
+    await route.fulfill({ response: res })
+  })
+  await page.getByRole('button', { name: 'Recover same intent' }).click()
+  await expect(page).toHaveURL(new RegExp('/operations/' + acceptedId + '$'))
+  await expect(
+    page.getByRole('heading', { name: 'Operation details' }),
+  ).toBeVisible()
+  await page.unroute(endpoint)
+  await page.getByRole('link', { name: 'Artifacts', exact: true }).click()
+  await page.getByRole('button', { name: 'Select deployment' }).click()
+  await expect(page.getByLabel('Application port')).toBeVisible()
+  await page.getByLabel('Application port').fill('8080')
+  await page.getByRole('button', { name: 'Review deployment' }).click()
+  let deployId = '',
+    deployKey = '',
+    deployBody = ''
+  await page.route(endpoint, async (route) => {
+    if (route.request().method() !== 'POST') {
+      await route.continue()
+      return
+    }
+    deployKey = route.request().headers()['idempotency-key'] ?? ''
+    deployBody = route.request().postData() ?? ''
+    expect(deployKey).not.toBe(originalKey)
+    const res = await route.fetch()
+    expect(res.status()).toBe(202)
+    deployId = (await res.json()).id
+    await route.abort()
+  })
+  await page.getByRole('button', { name: 'Confirm deployment' }).click()
+  await expect(
+    page.getByText('Acceptance is unknown.', { exact: false }),
+  ).toBeVisible()
+  await page.unroute(endpoint)
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click()
+  await expect(
+    page.getByRole('heading', { name: 'Operator sign in' }),
+  ).toBeVisible()
+  await login(page)
+  await expect(
+    page.getByRole('heading', { name: 'Unresolved intent' }),
+  ).toBeVisible()
+  await page.route(endpoint, async (route) => {
+    if (route.request().method() !== 'POST') {
+      await route.continue()
+      return
+    }
+    expect(route.request().headers()['idempotency-key']).toBe(deployKey)
+    expect(route.request().postData()).toBe(deployBody)
+    const res = await route.fetch()
+    expect(res.status()).toBe(200)
+    expect((await res.json()).id).toBe(deployId)
+    await route.fulfill({ response: res })
+  })
+  await page.getByRole('button', { name: 'Recover same intent' }).click()
+  await expect(page).toHaveURL(new RegExp('/operations/' + deployId + '$'))
+  await page.unroute(endpoint)
+  await expect(
+    page.getByRole('heading', { name: 'Operation details' }),
+  ).toBeVisible()
+  await expect(
+    page.getByRole('heading', { name: 'Unresolved intent' }),
+  ).toHaveCount(0)
+})

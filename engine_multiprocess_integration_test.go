@@ -344,9 +344,10 @@ func engineTestToken(t *testing.T) string {
 }
 
 type engineTestHTTPClient struct {
-	client *http.Client
-	base   string
-	token  string
+	client  *http.Client
+	base    string
+	token   string
+	console *consoleWorkflowTestClient
 }
 
 func newEngineTestHTTPClient(t *testing.T, address, token string) engineTestHTTPClient {
@@ -367,6 +368,9 @@ func newEngineTestHTTPClient(t *testing.T, address, token string) engineTestHTTP
 }
 
 func (api engineTestHTTPClient) request(ctx context.Context, method, path string, authorized bool, key string, body []byte) (int, http.Header, []byte, error) {
+	if api.console != nil && authorized && method == http.MethodPost && (key == "fixture-build" || key == "fixture-deploy") {
+		return api.console.submit(ctx, path, key, body)
+	}
 	request, err := http.NewRequestWithContext(ctx, method, api.base+path, bytes.NewReader(body))
 	if err != nil {
 		return 0, nil, nil, err
@@ -724,6 +728,10 @@ func runEngineMultiProcessBuild(t *testing.T, deploy, preview, recoverAPI bool) 
 		})
 	}
 	engine := startEngineTestOrchestrator(t, binary, fixture, workerEnv, caddyListenAddress)
+	if deploy && !preview && !recoverAPI && os.Getenv("NEXVARIN_CONSOLE_WORKFLOW_INTEGRATION") == "1" {
+		engine.api.console = startConsoleWorkflowTestClient(t, engine.api, fixture)
+		t.Log("real build and deploy submissions routed through authenticated Console")
+	}
 	path := "/v1/projects/" + fixture.projectID + "/repositories/" + fixture.repositoryID
 	body, err := json.Marshal(map[string]string{"operationType": "build", "sourceRevision": git.revision})
 	if err != nil {

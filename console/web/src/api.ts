@@ -111,3 +111,108 @@ export function pagePath(
   if (cursor) query.set('cursor', cursor)
   return scopePath(scope) + '/' + resource + '?' + query.toString()
 }
+
+export type Intent =
+  | { operationType: 'build'; sourceRevision: string }
+  | { operationType: 'deploy'; artifactId: string; applicationPort: number }
+
+export const isUUID = (v: unknown): v is string =>
+  typeof v === 'string' &&
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v)
+export const isRevision = (v: unknown): v is string =>
+  typeof v === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v)
+export class SubmissionError extends Error {
+  constructor(
+    message: string,
+    public retryAfter = 0,
+  ) {
+    super(message)
+  }
+}
+export async function submitIntent(
+  scope: Scope,
+  session: Session,
+  intent: Intent,
+  key: string,
+): Promise<Operation> {
+  let response: Response
+  try {
+    response = await fetch(apiPrefix + scopePath(scope) + '/operations', {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      redirect: 'error',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'X-CSRF-Token': session.csrfToken ?? '',
+        'Idempotency-Key': key,
+      },
+      body: JSON.stringify(intent),
+      signal: AbortSignal.timeout(20_000),
+    })
+  } catch {
+    throw new SubmissionError(
+      'Acceptance is unknown. Recover using the same intent.',
+    )
+  }
+  if (response.status === 401) {
+    window.location.replace('/login')
+    throw new SubmissionError('Sign in again to recover the same intent.')
+  }
+  if (response.status === 429) {
+    const raw = response.headers.get('Retry-After') ?? ''
+    const seconds = /^\d+$/.test(raw)
+      ? Math.min(60, Math.max(1, Number(raw)))
+      : 5
+    throw new SubmissionError(
+      'Rate limited. Wait before recovering the same intent.',
+      seconds,
+    )
+  }
+  if (!response.ok) {
+    const messages: Record<number, string> = {
+      400: 'Invalid submission.',
+      403: 'Request verification failed. Sign in again if necessary.',
+      404: 'Resource not found or unavailable in this scope.',
+      409: 'Intent conflicts or the scope is inactive.',
+      413: 'Request too large.',
+      422: 'Engine or Console rejected the intent.',
+    }
+    throw new SubmissionError(
+      messages[response.status] ??
+        'Acceptance is unknown. Recover using the same intent.',
+    )
+  }
+  try {
+    const replayed = response.headers.get('Idempotency-Replayed')
+    if (
+      !(
+        (response.status === 202 && replayed === 'false') ||
+        (response.status === 200 && replayed === 'true')
+      ) ||
+      !response.headers.get('Content-Type')?.startsWith('application/json')
+    )
+      throw new Error()
+    const op = (await response.json()) as Operation
+    if (
+      !isUUID(op.id) ||
+      op.projectId !== scope.projectId ||
+      op.repositoryId !== scope.repositoryId ||
+      op.operationType !== intent.operationType ||
+      (intent.operationType === 'build' &&
+        op.sourceRevision !== intent.sourceRevision) ||
+      typeof op.status !== 'string' ||
+      !Number.isInteger(op.attemptCount) ||
+      !Number.isInteger(op.maxAttempts) ||
+      !Number.isFinite(Date.parse(op.createdAt)) ||
+      !Number.isFinite(Date.parse(op.updatedAt))
+    )
+      throw new Error()
+    return op
+  } catch {
+    throw new SubmissionError(
+      'Invalid acceptance response. Recover using the same intent.',
+    )
+  }
+}

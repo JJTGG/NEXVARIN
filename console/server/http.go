@@ -49,6 +49,8 @@ func newApp(cfg config) *app {
 	m.HandleFunc("GET "+apiPrefix+"/repositories", a.auth(a.repositories))
 	prefix := apiPrefix + "/projects/{p}/repositories/{r}"
 	m.HandleFunc("GET "+prefix+"/operations", a.auth(a.scoped(a.operations)))
+	m.HandleFunc("POST "+prefix+"/operations", a.csrf(a.scoped(a.submitOperation)))
+	m.HandleFunc("GET "+prefix+"/artifacts/{id}/deployment-eligibility", a.auth(a.scoped(a.deploymentEligibility)))
 	m.HandleFunc("GET "+prefix+"/operations/{id}", a.auth(a.scoped(a.operation)))
 	m.HandleFunc("GET "+prefix+"/artifacts", a.auth(a.scoped(a.artifacts)))
 	m.HandleFunc("/", a.static)
@@ -81,12 +83,7 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			problem(w, 403, "origin_rejected", "Request origin rejected")
 			return
 		}
-		// Reject unlabeled content and all unregistered mutations, even if
-		// a future UI accidentally sends a request to an Engine operation URL.
-		if r.Method != http.MethodGet && r.URL.Path != apiPrefix+"/session" {
-			problem(w, 405, "method_not_allowed", "Method not available in this release")
-			return
-		}
+
 	}
 	a.mux.ServeHTTP(w, r)
 }

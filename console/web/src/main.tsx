@@ -1,3 +1,4 @@
+import { Workflows } from './workflows'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -170,27 +171,50 @@ type Loaded<T> = {
   error?: string
   fetchedAt?: string
 }
-function useResource<T>(url: string) {
+function useResource<T>(url: string, poll?: (data: T) => boolean) {
   const [value, setValue] = useState<Loaded<T>>({ loading: true })
   const [revision, setRevision] = useState(0)
+  const [failures, setFailures] = useState(0)
   useEffect(() => {
     const controller = new AbortController()
     setValue((v) => ({ ...v, loading: true, error: undefined }))
     request<T>(url, { signal: controller.signal })
       .then((data) => {
-        if (!controller.signal.aborted)
+        if (!controller.signal.aborted) {
+          setFailures(0)
           setValue({
             data,
             loading: false,
             fetchedAt: new Date().toISOString(),
           })
+        }
       })
       .catch((error) => {
-        if (!controller.signal.aborted)
+        if (!controller.signal.aborted) {
+          setFailures((n) => n + 1)
           setValue((v) => ({ ...v, loading: false, error: message(error) }))
+        }
       })
     return () => controller.abort()
   }, [url, revision])
+  useEffect(() => {
+    if (!poll || value.loading || !value.data || !poll(value.data)) return
+    let timer: number | undefined
+    const schedule = () => {
+      window.clearTimeout(timer)
+      if (document.visibilityState === 'visible')
+        timer = window.setTimeout(
+          () => setRevision((n) => n + 1),
+          Math.min(30000, 3000 * 2 ** Math.min(failures, 4)),
+        )
+    }
+    schedule()
+    document.addEventListener('visibilitychange', schedule)
+    return () => {
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', schedule)
+    }
+  }, [poll, value.loading, value.data, failures])
   return { ...value, refresh: () => setRevision((n) => n + 1) }
 }
 function Heading({
@@ -453,12 +477,11 @@ function History({ scope, kind }: { scope: Scope; kind?: 'build' | 'deploy' }) {
           </button>
         }
       />
-      {kind && (
+      {kind === 'deploy' && (
         <Notice>
-          {kind === 'build'
-            ? 'Build submission'
-            : 'Deployment submission and resource status'}{' '}
-          are not enabled in the foundation.
+          Choose a verified artifact on the <a href="/artifacts">Artifacts</a>{' '}
+          page to submit a deployment. Runtime and route state are not yet
+          available.
         </Notice>
       )}
       <div className="card">
@@ -517,9 +540,12 @@ function History({ scope, kind }: { scope: Scope; kind?: 'build' | 'deploy' }) {
     </>
   )
 }
+const activeOperation = (op: Operation) =>
+  !['succeeded', 'failed', 'cancelled', 'unknown'].includes(op.status)
 function OperationDetail({ scope, id }: { scope: Scope; id: string }) {
   const record = useResource<Operation>(
     scopePath(scope) + '/operations/' + encodeURIComponent(id),
+    activeOperation,
   )
   const op = record.data
   return (
@@ -591,7 +617,13 @@ function OperationDetail({ scope, id }: { scope: Scope; id: string }) {
     </>
   )
 }
-function Artifacts({ scope }: { scope: Scope }) {
+function Artifacts({
+  scope,
+  selectArtifact,
+}: {
+  scope: Scope
+  selectArtifact: (id: string) => void
+}) {
   const list = usePages<Artifact>(scope, 'artifacts')
   return (
     <>
@@ -630,6 +662,7 @@ function Artifacts({ scope }: { scope: Scope }) {
                     <th>Build</th>
                     <th>Status</th>
                     <th>Verified</th>
+                    <th>Action</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -650,6 +683,11 @@ function Artifacts({ scope }: { scope: Scope }) {
                         <Badge state={a.verificationStatus} />
                       </td>
                       <td>{date(a.verifiedAt)}</td>
+                      <td>
+                        <button onClick={() => selectArtifact(a.id)}>
+                          Select deployment
+                        </button>
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -678,6 +716,7 @@ function Shell({ session }: { session: Session }) {
   const [logoutError, setLogoutError] = useState('')
   const [logoutBusy, setLogoutBusy] = useState(false)
   const scope = scopes.data?.[0]
+  const [selectedArtifact, setSelectedArtifact] = useState<string>()
   async function logout() {
     setLogoutBusy(true)
     setLogoutError('')
@@ -735,7 +774,8 @@ function Shell({ session }: { session: Session }) {
     )
   else if (currentPath === '/builds')
     content = <History scope={scope} kind="build" />
-  else if (currentPath === '/artifacts') content = <Artifacts scope={scope} />
+  else if (currentPath === '/artifacts')
+    content = <Artifacts scope={scope} selectArtifact={setSelectedArtifact} />
   else if (currentPath === '/deployments')
     content = <History scope={scope} kind="deploy" />
   else content = <Overview scope={scope} />
@@ -779,7 +819,7 @@ function Shell({ session }: { session: Session }) {
         </nav>
         <div className="sidebar-bottom">
           <span className="dev-label">Local development</span>
-          <small>Read-only foundation</small>
+          <small>Development workflows</small>
         </div>
       </aside>
       <div className="workspace">
@@ -794,6 +834,21 @@ function Shell({ session }: { session: Session }) {
         </header>
         <main id="main" tabIndex={-1}>
           {logoutError && <Notice error>{logoutError}</Notice>}
+          {scope && (
+            <Workflows
+              scope={scope}
+              session={session}
+              mode={
+                currentPath === '/builds'
+                  ? 'build'
+                  : currentPath === '/artifacts'
+                    ? 'deploy'
+                    : undefined
+              }
+              artifactID={selectedArtifact}
+              clearArtifact={() => setSelectedArtifact(undefined)}
+            />
+          )}
           {content}
         </main>
       </div>

@@ -105,7 +105,7 @@ func TestHTTPAuthOriginCSRFAndSecurityHeaders(t *testing.T) {
 		}
 	}
 	w = req(a, "POST", apiRepoPath()+"/operations", `{"operationType":"build"}`, c, a.cfg.origin, csrf)
-	if w.Code != 405 || calls.Load() != 0 {
+	if w.Code != 400 || calls.Load() != 0 {
 		t.Fatal("mutation exposed")
 	}
 	w = req(a, "DELETE", apiPrefix+"/session", "", c, a.cfg.origin, csrf)
@@ -298,5 +298,137 @@ func TestSessionProbeDoesNotExtendIdleTime(t *testing.T) {
 	w = req(a, "GET", apiPrefix+"/session", "", c, "", "")
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"authenticated":false`) {
 		t.Fatal("session probe extended idle expiry")
+	}
+}
+
+func TestSubmissionRoutesStrictAndReplay(t *testing.T) {
+	var calls atomic.Int32
+	a := appFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" {
+			t.Error("unexpected discovery on replay")
+			w.WriteHeader(500)
+			return
+		}
+		if r.Header.Get("Idempotency-Key") != strings.Repeat("a", 64) {
+			t.Error("key changed")
+		}
+		n := calls.Add(1)
+		if n == 1 {
+			w.Header().Set("Idempotency-Replayed", "false")
+			writeJSON(w, 202, opFixture(testScope, operationID, "queued", "build"))
+			return
+		}
+		if n == 2 {
+			w.Header().Set("Idempotency-Replayed", "true")
+			writeJSON(w, 200, opFixture(testScope, operationID, "queued", "build"))
+			return
+		}
+		w.WriteHeader(409)
+	})
+	c, csrf := loginFixture(t, a)
+	path := apiRepoPath() + "/operations"
+	body := fmt.Sprintf(`{"operationType":"build","sourceRevision":%q}`, testRevision)
+	send := func(path, body, origin, token string, cookie *http.Cookie, keys ...string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", a.cfg.origin+path, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Origin", origin)
+		r.Header.Set("X-CSRF-Token", token)
+		for _, k := range keys {
+			r.Header.Add("Idempotency-Key", k)
+		}
+		if cookie != nil {
+			r.AddCookie(cookie)
+		}
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, r)
+		return w
+	}
+	key := strings.Repeat("a", 64)
+	if w := send(path, body, a.cfg.origin, csrf, nil, key); w.Code != 401 {
+		t.Fatalf("auth %d", w.Code)
+	}
+	if w := send(path, body, a.cfg.origin, "wrong", c, key); w.Code != 403 {
+		t.Fatalf("csrf %d", w.Code)
+	}
+	if w := send(path, body, "https://foreign.test", csrf, c, key); w.Code != 403 {
+		t.Fatalf("origin %d", w.Code)
+	}
+	if w := send(strings.Replace(path, testScope.RepositoryID, anotherID, 1), body, a.cfg.origin, csrf, c, key); w.Code != 404 {
+		t.Fatalf("scope %d", w.Code)
+	}
+	if w := send(path, body, a.cfg.origin, csrf, c, key, key); w.Code != 400 {
+		t.Fatalf("duplicate key %d", w.Code)
+	}
+	for _, bad := range []string{`{"operationType":"cleanup"}`, `{"operationType":"build","sourceRevision":"main"}`, `{"operationType":"deploy","artifactId":"40000000-0000-4000-8000-000000000001","applicationPort":65536}`, `{"operationType":"build","operationType":"build"}`, body + " {}", strings.Replace(body, "sourceRevision", "SourceRevision", 1)} {
+		if w := send(path, bad, a.cfg.origin, csrf, c, key); w.Code != 422 {
+			t.Fatalf("invalid intent %d", w.Code)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatal("invalid request reached Engine")
+	}
+	for i, want := range []int{202, 200, 409} {
+		w := send(path, body, a.cfg.origin, csrf, c, key)
+		if w.Code != want {
+			t.Fatalf("response %d want %d", w.Code, want)
+		}
+		if i < 2 && (!strings.Contains(w.Body.String(), operationID) || strings.Contains(w.Body.String(), testToken)) {
+			t.Fatal("invalid acceptance")
+		}
+	}
+}
+
+func TestDeploymentEligibility(t *testing.T) {
+	a := appFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/artifacts") {
+			writeJSON(w, 200, map[string]any{"items": []any{artifactFixture(testScope)}})
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, operationID) {
+			writeJSON(w, 200, opFixture(testScope, operationID, "succeeded", "build"))
+			return
+		}
+		w.WriteHeader(404)
+	})
+	c, _ := loginFixture(t, a)
+	w := req(a, "GET", apiRepoPath()+"/artifacts/"+artifactID+"/deployment-eligibility", "", c, "", "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), artifactID) || strings.Contains(w.Body.String(), "/private/path") {
+		t.Fatal("eligibility failed")
+	}
+	w = req(a, "GET", apiRepoPath()+"/artifacts/"+anotherID+"/deployment-eligibility", "", c, "", "")
+	if w.Code != 404 {
+		t.Fatal("absent artifact offered")
+	}
+}
+
+func TestDeploymentReplaySurvivesUnavailableDiscovery(t *testing.T) {
+	var posts atomic.Int32
+	a := appFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" {
+			t.Error("mutable preflight rerun")
+			w.WriteHeader(503)
+			return
+		}
+		if posts.Add(1) == 1 {
+			w.Header().Set("Idempotency-Replayed", "false")
+			writeJSON(w, 202, opFixture(testScope, operationID, "queued", "deploy"))
+			return
+		}
+		w.Header().Set("Idempotency-Replayed", "true")
+		writeJSON(w, 200, opFixture(testScope, operationID, "needs_reconciliation", "deploy"))
+	})
+	c, csrf := loginFixture(t, a)
+	for _, want := range []int{202, 200} {
+		r := httptest.NewRequest("POST", a.cfg.origin+apiRepoPath()+"/operations", strings.NewReader(fmt.Sprintf(`{"operationType":"deploy","artifactId":%q,"applicationPort":8080}`, artifactID)))
+		r.AddCookie(c)
+		r.Header.Set("Origin", a.cfg.origin)
+		r.Header.Set("X-CSRF-Token", csrf)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Idempotency-Key", strings.Repeat("b", 64))
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, r)
+		if w.Code != want || !strings.Contains(w.Body.String(), operationID) {
+			t.Fatalf("deploy replay %d", w.Code)
+		}
 	}
 }

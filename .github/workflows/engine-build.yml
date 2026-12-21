@@ -1,6 +1,8 @@
 name: NEXVARIN engine build acceptance
 
 on:
+  push:
+    branches: ['console/workflows']
   pull_request:
     branches:
       - main
@@ -306,6 +308,22 @@ jobs:
           grep -E '^--- PASS: TestEngineMultiProcessAPIRecoveryIntegration \(' "$work_dir/api-recovery-result.log"
           echo "Validated API restart with preserved operation and artifact identity."
           echo "Interrupted worker/ingress execution and dependency failure recovery remain outstanding."
+
+      - name: Set up Node for Console acceptance
+        if: github.ref == 'refs/heads/console/workflows'
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Compile Console for real runtime submissions
+        if: github.ref == 'refs/heads/console/workflows'
+        run: |
+          cd console/web
+          npm ci
+          npm run build
+          cd ../server
+          go build -o "$RUNNER_TEMP/nexvarin-console" .
+          echo "NEXVARIN_TEST_CONSOLE_BINARY=$RUNNER_TEMP/nexvarin-console" >> "$GITHUB_ENV"
+          echo "NEXVARIN_CONSOLE_WORKFLOW_INTEGRATION=1" >> "$GITHUB_ENV"
 
       - name: Exercise real API-driven OCI deployment
         shell: bash
