@@ -77,7 +77,7 @@ type Engine struct {
 }
 
 func newEngine(cfg config) *Engine {
-	return &Engine{origin: cfg.engineOrigin, token: cfg.engineToken, scope: cfg.scope,
+	e := &Engine{origin: cfg.engineOrigin, token: cfg.engineToken, scope: cfg.scope,
 		client: &http.Client{
 			Timeout:       6 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -89,6 +89,18 @@ func newEngine(cfg config) *Engine {
 			},
 		}, calls: make(chan struct{}, 4),
 	}
+	if cfg.connectorSocket != "" {
+		e.origin = connectorOrigin
+		e.token = ""
+		t := e.client.Transport.(*http.Transport)
+		t.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			if network != "tcp" || address != "nexvarin-connector.invalid:80" {
+				return nil, errEngineResponse
+			}
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", cfg.connectorSocket)
+		}
+	}
+	return e
 }
 
 func (e *Engine) request(ctx context.Context, method, path string, body []byte, key string, auth bool) ([]byte, int, http.Header, error) {
@@ -105,7 +117,7 @@ func (e *Engine) request(ctx context.Context, method, path string, body []byte, 
 		return nil, 0, nil, errEngineResponse
 	}
 	req.Header.Set("Accept", "application/json")
-	if auth {
+	if auth && e.token != "" {
 		req.Header.Set("Authorization", "Bearer "+e.token)
 	}
 	if body != nil {

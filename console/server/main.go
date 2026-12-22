@@ -16,6 +16,9 @@ import (
 )
 
 func run() error {
+	if len(os.Args) == 2 && os.Args[1] == "host-connector" {
+		return runHostConnector()
+	}
 	if len(os.Args) == 2 && os.Args[1] == "hash-password" {
 		data, err := io.ReadAll(io.LimitReader(bufio.NewReader(os.Stdin), passwordMax+3))
 		if err != nil || len(data) > passwordMax+2 {

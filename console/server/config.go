@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -29,6 +30,7 @@ func (s Scope) matches(p, r string) bool {
 
 type config struct {
 	listen, origin, engineOrigin, engineToken string
+	connectorSocket                           string
 	scope                                     Scope
 	password                                  passwordHash
 }
@@ -67,20 +69,27 @@ func readPrivateFile(path string, limit int64) (string, error) {
 func loadConfig() (config, error) {
 	var c config
 	if os.Getenv("NEXVARIN_CONSOLE_DEV") != "1" {
-		return c, errors.New("foundation supports explicit trusted-host development only; production connector is not implemented")
+		return c, errors.New("Console listener is restricted to explicit trusted-host development; production ingress is not implemented")
 	}
 	c.listen = os.Getenv("NEXVARIN_CONSOLE_LISTEN_ADDR")
 	if c.listen == "" {
 		c.listen = "127.0.0.1:4173"
 	}
+	c.connectorSocket = os.Getenv("NEXVARIN_CONSOLE_CONNECTOR_SOCKET")
 	engine := os.Getenv("NEXVARIN_CONSOLE_ENGINE_ADDR")
+	if c.connectorSocket != "" && (engine != "" || os.Getenv("NEXVARIN_CONSOLE_ENGINE_TOKEN_FILE") != "" || os.Getenv("NEXVARIN_API_TOKEN") != "" || os.Getenv("NEXVARIN_CONNECTOR_ENGINE_TOKEN_FILE") != "" || !validSocketPath(c.connectorSocket)) {
+		return c, errors.New("connector mode requires an absolute socket and no direct Engine credentials or address")
+	}
 	if engine == "" {
 		engine = "127.0.0.1:8080"
 	}
-	if !loopbackAddress(c.listen) || !loopbackAddress(engine) || c.listen == engine {
+	if !loopbackAddress(c.listen) || (c.connectorSocket == "" && (!loopbackAddress(engine) || c.listen == engine)) {
 		return c, errors.New("Console and Engine require distinct literal IPv4 loopback addresses and valid ports")
 	}
 	c.origin, c.engineOrigin = "http://"+c.listen, "http://"+engine
+	if c.connectorSocket != "" {
+		c.engineOrigin = connectorOrigin
+	}
 	c.scope = Scope{
 		ProjectID:       os.Getenv("NEXVARIN_CONSOLE_PROJECT_ID"),
 		RepositoryID:    os.Getenv("NEXVARIN_CONSOLE_REPOSITORY_ID"),
@@ -102,9 +111,11 @@ func loadConfig() (config, error) {
 		}
 	}
 	var err error
-	c.engineToken, err = readPrivateFile(os.Getenv("NEXVARIN_CONSOLE_ENGINE_TOKEN_FILE"), 4096)
-	if err != nil || len(c.engineToken) < 32 || !bearerPattern.MatchString(c.engineToken) {
-		return c, errors.New("configure a protected Engine token file")
+	if c.connectorSocket == "" {
+		c.engineToken, err = readPrivateFile(os.Getenv("NEXVARIN_CONSOLE_ENGINE_TOKEN_FILE"), 4096)
+		if err != nil || len(c.engineToken) < 32 || !bearerPattern.MatchString(c.engineToken) {
+			return c, errors.New("configure a protected Engine token file")
+		}
 	}
 
 	hash, err := readPrivateFile(os.Getenv("NEXVARIN_CONSOLE_PASSWORD_HASH_FILE"), 512)
@@ -115,8 +126,13 @@ func loadConfig() (config, error) {
 	if err != nil {
 		return c, errors.New("invalid operator password hash; provision with hash-password")
 	}
-	if c.password.verify(c.engineToken) {
+	if c.engineToken != "" && c.password.verify(c.engineToken) {
 		return c, errors.New("operator password must be independent of the Engine token")
 	}
 	return c, nil
+}
+
+// Only a fixed absolute local socket path; never a URL or a relative path.
+func validSocketPath(p string) bool {
+	return filepath.IsAbs(p) && filepath.Clean(p) == p && len(p) < 104 && !strings.ContainsAny(p, "\x00\r\n") && filepath.Base(p) != "."
 }

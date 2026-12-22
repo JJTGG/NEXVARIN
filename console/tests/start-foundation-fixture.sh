@@ -4,8 +4,10 @@ base="$(cd "$(dirname "$0")/.." && pwd)"
 tmp="$(mktemp -d)"
 engine_pid=""
 console_pid=""
+connector_pid=""
 cleanup() {
   if [[ -n "$console_pid" ]]; then kill "$console_pid" 2>/dev/null || true; wait "$console_pid" 2>/dev/null || true; fi
+  if [[ -n "$connector_pid" ]]; then kill "$connector_pid" 2>/dev/null || true; wait "$connector_pid" 2>/dev/null || true; fi
   if [[ -n "$engine_pid" ]]; then kill "$engine_pid" 2>/dev/null || true; wait "$engine_pid" 2>/dev/null || true; fi
   rm -rf -- "$tmp"
 }
@@ -40,5 +42,28 @@ for i in $(seq 1 50); do
   sleep .1
 done
 curl -fsS "http://127.0.0.1:4181/health/live" >/dev/null
-"$base/bin/nexvarin-console" & console_pid=$!
+if [[ "${CONSOLE_TEST_CONNECTOR:-}" == "1" ]]; then
+  mkdir -m 700 "$tmp/socket"
+  socket="$tmp/socket/control.sock"
+  NEXVARIN_CONNECTOR_PROTOTYPE=1 \
+  NEXVARIN_CONNECTOR_SOCKET="$socket" \
+  NEXVARIN_CONNECTOR_ENGINE_ADDR="$NEXVARIN_LISTEN_ADDR" \
+  NEXVARIN_CONNECTOR_ENGINE_TOKEN_FILE="$tmp/token" \
+  NEXVARIN_CONNECTOR_PROJECT_ID="$NEXVARIN_CONSOLE_PROJECT_ID" \
+  NEXVARIN_CONNECTOR_REPOSITORY_ID="$NEXVARIN_CONSOLE_REPOSITORY_ID" \
+  NEXVARIN_CONNECTOR_EXPIRES_AT="$(date -u -d '+30 minutes' +%Y-%m-%dT%H:%M:%SZ)" \
+    "$base/bin/nexvarin-console" host-connector & connector_pid=$!
+  for i in $(seq 1 50); do
+    if curl -fsS --noproxy "*" --unix-socket "$socket" http://nexvarin-connector.invalid/health/live >/dev/null 2>&1; then break; fi
+    kill -0 "$connector_pid"
+    sleep .1
+  done
+  curl -fsS --noproxy "*" --unix-socket "$socket" http://nexvarin-connector.invalid/health/live >/dev/null
+  # The Console process receives neither the token nor a token file reference,
+  # nor direct Engine address. Engine + connector are independent host processes.
+  env -u NEXVARIN_API_TOKEN -u NEXVARIN_CONSOLE_ENGINE_TOKEN_FILE -u NEXVARIN_CONSOLE_ENGINE_ADDR \
+    NEXVARIN_CONSOLE_CONNECTOR_SOCKET="$socket" "$base/bin/nexvarin-console" & console_pid=$!
+else
+  "$base/bin/nexvarin-console" & console_pid=$!
+fi
 wait "$console_pid"

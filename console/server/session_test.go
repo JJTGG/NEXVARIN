@@ -177,4 +177,14 @@ func TestPrivateFileAndConfig(t *testing.T) {
 	if cfg, err := loadConfig(); err != nil || cfg.engineToken != "local-secret-fixture-0123456789abcdef" {
 		t.Fatalf("valid config rejected: %v", err)
 	}
+	t.Setenv("NEXVARIN_CONSOLE_CONNECTOR_SOCKET", filepath.Join(dir, "control.sock"))
+	if _, err := loadConfig(); err == nil {
+		t.Fatal("mixed direct and connector config accepted")
+	}
+	t.Setenv("NEXVARIN_CONSOLE_ENGINE_ADDR", "")
+	t.Setenv("NEXVARIN_CONSOLE_ENGINE_TOKEN_FILE", "")
+	if cfg, err := loadConfig(); err != nil || cfg.engineToken != "" || cfg.engineOrigin != connectorOrigin {
+		t.Fatalf("connector config rejected: %v", err)
+	}
+
 }
