@@ -10,18 +10,57 @@ NEXVARIN aims to reduce unnecessary dependence on external infrastructure platfo
 
 > Build infrastructure we can understand, control, verify, and progressively teach to manage itself.
 
-## Project Status
+## Engineering status
 
-- **Phase:** Initial engine implementation and integration
-- **Project definition:** Q1–Q10 locked
-- **Initial build specification:** v0.1 locked
-- **Control-plane foundation:** Implemented, with integration and acceptance work ongoing
-- **Database layer:** Initial schema and sequential SQL migrations implemented; local PostgreSQL setup and operational bootstrap remain in progress
-- **Build and runtime components:** BuildKit and rootless Podman installed and independently smoke-tested in the development environment
-- **Deployment and routing:** Deployment execution and durable route-management components implemented; complete end-to-end validation remains outstanding
-- **Production readiness:** Not established
+**Development software — production readiness is not established.** NEXVARIN's initial Engine is a constrained build-to-preview-deployment system. The public default branch is the initial Engine foundation; the [Console integration branch](https://github.com/JJTGG/NEXVARIN/tree/console/connector) contains later controlled Engine acceptance work and a separate development Console.
 
-NEXVARIN is under active development. Individual components and local smoke tests are not evidence that the complete engine is production-ready. The full API-to-build-to-deployment-to-preview-route lifecycle, operational supervision, and failure-recovery acceptance criteria must be demonstrated before the initial engine can be considered complete.
+| Area | Evidence and boundary |
+| --- | --- |
+| Engine foundation | Go control API, worker, ingress processes and durable PostgreSQL state; default-branch validation passed on `6b0fca6cb97f`. |
+| Build and deploy | Controlled HTTPS Git checkout, BuildKit OCI archive, rootless Podman and Caddy preview path passed a disposable Linux CI acceptance run on `console/workflows`. |
+| Console | Separate Go server with embedded React/TypeScript UI; development-only, trusted loopback, configured repository, authenticated build/deploy submissions through the Engine API. |
+| Console validation | Browser fixtures and actual Engine API with disposable PostgreSQL tested on `13fda29061ab`. Seeded fixture records do not demonstrate real workloads. |
+| Operational readiness | Persistent-host restarts/reboot, backup restoration, supervision, storage integrity, production security and other release gates remain separate. |
+
+The Console is **not** a production operator portal. Do not expose or deploy it publicly. Production authentication, restricted ingress, and host connector/profile acceptance remain outstanding. A green workflow does not establish complete operational acceptance.
+
+### Verified workflow evidence
+
+- [Engine validation](https://github.com/JJTGG/NEXVARIN/actions/runs/49394126598) — `main`, `6b0fca6cb97f`, December 14, 2026.
+- [Real Engine build-to-preview acceptance](https://github.com/JJTGG/NEXVARIN/actions/runs/50877497816) — `console/workflows`, `2040b3fd19f7`, successful real HTTPS Git, BuildKit, API-driven OCI deployment, API restart/durable recovery, and Caddy preview job. This is evidence for that revision, not a new acceptance run against `console/connector`.
+- [Console workflow validation](https://github.com/JJTGG/NEXVARIN/actions/runs/51021454636) — `console/connector`, `13fda29061ab`, December 22, 2026. The workflow ran frontend validation, Go tests/vet/build, browser fixtures, host connector fixture tests, and real Engine API/PostgreSQL browser tests with durable submissions.
+
+## Initial Engine architecture
+
+```mermaid
+flowchart LR
+    Client["Authorized operator or client"]
+    API["Engine API · Go"]
+    DB[("PostgreSQL durable state")]
+    Worker["Operation worker · Go"]
+    Ingress["Ingress controller · Go"]
+    Git["Registered HTTPS Git source"]
+    BuildKit["BuildKit"]
+    OCI["Verified OCI archive"]
+    Podman["Rootless Podman"]
+    App["Loopback application"]
+    Caddy["Caddy preview router"]
+    Preview["Controlled preview request"]
+    Client --> API
+    API <--> DB
+    Worker <--> DB
+    Ingress <--> DB
+    Worker --> Git
+    Worker --> BuildKit
+    BuildKit --> OCI
+    Worker --> Podman
+    OCI --> Podman
+    Podman --> App
+    Ingress --> Caddy
+    Preview --> Caddy --> App
+```
+
+This is the controlled initial Engine topology from the public design and integration contract. It is not a multi-tenant production architecture. PostgreSQL coordinates durable desired state; the worker executes builds/deployments; ingress independently reconciles Caddy routing. Application traffic is constrained to the verified loopback upstream. The development Console accesses the Engine through its authorized REST API rather than a separate state database.
 
 ## Vision
 
@@ -126,23 +165,25 @@ The control plane uses separate API, worker, and ingress processes. PostgreSQL i
 
 The initial scope is deliberately bounded. Public registration, arbitrary untrusted builds, production multi-tenancy, multi-node scheduling, and support for multiple ingress servers are not part of this first engine acceptance target.
 
-### Implementation Baseline
+## Implementation and acceptance references
 
-| Area | Current direction / status |
-|---|---|
-| Control API and worker processes | Go; implemented, integration acceptance ongoing |
-| Durable state | PostgreSQL; schema and sequential SQL migrations implemented |
-| API contracts | OpenAPI |
-| Build engine | BuildKit; installed and independently smoke-tested |
-| Build artifact | OCI-compatible archive; manual BuildKit-to-Podman transfer smoke-tested |
-| Initial runtime | Rootless Podman; independently smoke-tested |
-| Initial ingress | Caddy; integration and end-to-end acceptance outstanding |
-| Web console | Planned; not yet established as part of the initial engine |
-| Telemetry | OpenTelemetry remains a planned direction |
+- [OpenAPI contract on main](https://github.com/JJTGG/NEXVARIN/blob/main/api/openapi.yaml)
+- [Multi-process integration contract](https://github.com/JJTGG/NEXVARIN/blob/console/connector/docs/testing/multiprocess-integration-contract.md) — describes the controlled lifecycle and test topology; its document status is proposed.
+- [Isolated engine operational runbook](https://github.com/JJTGG/NEXVARIN/blob/console/connector/docs/operations/engine.md) — preparation, startup, supervision, recovery and separate release evidence.
+- [Development Console README](https://github.com/JJTGG/NEXVARIN/blob/console/connector/console/README.md) — supported workflows, local-only operator setup, build prerequisites and acceptance tests.
 
-The local BuildKit-to-Podman smoke test validates that the development environment can build, export, load, and run an OCI image. It does not yet prove that NEXVARIN's production execution path transfers and deploys the exact artifact produced by its own build operation.
+### Local source checks
 
-Technology choices may evolve where testing identifies a concrete compatibility, security, or operational reason to change them.
+The default branch declares Go 1.27 and toolchain Go 1.27.2 in `go.mod`. On a disposable development checkout:
+
+```bash
+git clone https://github.com/JJTGG/NEXVARIN.git
+cd NEXVARIN
+go test ./...
+go vet ./...
+```
+
+These source and unit checks do not run or prove the full Engine lifecycle. The integration workflows require isolated PostgreSQL, rootless BuildKit and Podman, Caddy, and a controlled HTTPS Git fixture. Follow the runbook on the relevant development branch; do not use live hosts or credentials for acceptance tests.
 
 ## Acceptance and Reliability
 
@@ -176,17 +217,13 @@ NEXVARIN aims to become an independently operated infrastructure ecosystem whose
 
 Progress will be judged by working capabilities, verified guarantees, operational evidence, and sustainable maintenance—not simply by the number of systems or features created.
 
-## Current Priorities
+## Current priorities
 
-1. Complete the PostgreSQL operational setup and establish a safe, repeatable database bootstrap and migration procedure.
-2. Prove the complete BuildKit-produced OCI artifact handoff into the NEXVARIN deployment executor and rootless Podman runtime.
-3. Implement and validate a controlled HTTPS Git source fixture and immutable source checkout path.
-4. Build the executable multi-process integration harness for independently running API, worker, and ingress processes.
-5. Verify preview-route creation, Caddy reconciliation, and an actual request through the preview hostname to the deployed application.
-6. Complete failure, restart, recovery, shutdown, and cleanup acceptance tests.
-7. Establish repeatable operational procedures before expanding the engine's scope.
-
-The initial engine scope remains the priority until its acceptance criteria are demonstrated.
+1. Repeat and record the controlled end-to-end build, deploy and route acceptance on the relevant exact revision.
+2. Demonstrate persistent-host startup, bounded supervision, restart/reboot behaviour, storage integrity and verified backup restoration.
+3. Validate remaining Engine reconciliation, cleanup and failure-recovery scenarios; distinguish accepted test evidence from operational guarantees.
+4. Complete the development Console's host-connector/profile and access-boundary acceptance, before production exposure.
+5. Document explicit operational prerequisites and acceptance gates before expanding scope or declaring any release production-ready.
 
 ## Licensing and Contributions
 
